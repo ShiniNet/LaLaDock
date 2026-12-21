@@ -1,0 +1,88 @@
+name: Build LaLaDock Receiver Firmware
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'receiver/**'
+      - '.github/workflows/build-receiver.yml'
+  pull_request:
+    paths:
+      - 'receiver/**'
+  workflow_dispatch:
+
+jobs:
+  build-receiver:
+    runs-on: ubuntu-latest
+    env:
+      NCS_VERSION: v2.9.0
+      ZEPHYR_SDK_VERSION: 0.17.0
+
+    steps:
+      - name: Checkout LaLaDock
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build gperf ccache dfu-util device-tree-compiler \
+            wget xz-utils python3-pip python3-venv
+
+      - name: Setup Python & west
+        run: |
+          python3 -m venv ~/.venv
+          source ~/.venv/bin/activate
+          pip install --upgrade pip west
+
+      - name: Cache Zephyr SDK
+        id: cache-sdk
+        uses: actions/cache@v4
+        with:
+          path: ~/zephyr-sdk-${{ env.ZEPHYR_SDK_VERSION }}
+          key: zephyr-sdk-${{ env.ZEPHYR_SDK_VERSION }}-arm
+
+      - name: Install Zephyr SDK (ARM)
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        run: |
+          cd ~
+          wget -q https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v${ZEPHYR_SDK_VERSION}/zephyr-sdk-${ZEPHYR_SDK_VERSION}_linux-x86_64_minimal.tar.xz
+          tar xf zephyr-sdk-${ZEPHYR_SDK_VERSION}_linux-x86_64_minimal.tar.xz
+          cd zephyr-sdk-${ZEPHYR_SDK_VERSION}
+          ./setup.sh -t arm-zephyr-eabi -h -c
+          rm -f ~/zephyr-sdk-${ZEPHYR_SDK_VERSION}_linux-x86_64_minimal.tar.xz
+
+      - name: Cache NCS workspace
+        id: cache-ncs
+        uses: actions/cache@v4
+        with:
+          path: ~/ncs
+          key: ncs-${{ env.NCS_VERSION }}-v1
+
+      - name: Init & update NCS ${{ env.NCS_VERSION }}
+        if: steps.cache-ncs.outputs.cache-hit != 'true'
+        run: |
+          source ~/.venv/bin/activate
+          mkdir -p ~/ncs
+          cd ~/ncs
+          west init -m https://github.com/nrfconnect/sdk-nrf --mr ${{ env.NCS_VERSION }}
+          west update --narrow -o=--depth=1
+          west zephyr-export
+          pip install -r zephyr/scripts/requirements-base.txt
+          pip install -r nrf/scripts/requirements.txt
+
+      - name: Build receiver UF2 (xiao_ble)
+        run: |
+          source ~/.venv/bin/activate
+          export ZEPHYR_BASE=~/ncs/zephyr
+          export ZEPHYR_TOOLCHAIN_VARIANT=zephyr
+          export ZEPHYR_SDK_INSTALL_DIR=~/zephyr-sdk-${{ env.ZEPHYR_SDK_VERSION }}
+          cd ${{ github.workspace }}/receiver
+          west build -p --no-sysbuild -b xiao_ble -d build
+
+      - name: Upload laladock_receiver.uf2
+        uses: actions/upload-artifact@v4
+        with:
+          name: laladock-receiver-uf2
+          path: receiver/build/zephyr/zephyr.uf2
+          if-no-files-found: error

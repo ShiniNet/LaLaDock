@@ -1,0 +1,263 @@
+/*
+ * ZMK Level 3 — Low-Latency BLE Transport & Dynamic Slave Latency Module (v3 - HIL Verified)
+ *
+ * Fixes vs v2 (identified via 3-node Real-Hardware ZMK HIL):
+ *   1. Split Peripheral NEVER initiates bt_conn_le_param_update() — Central is the single
+ *      controller of the Split link, eliminating LMP/LL param-update collisions and
+ *      split-brain Idle thrashing (where Peripheral went Idle while Central was Active).
+ *   2. Registers .le_param_updated callback to detect when Zephyr's 5s
+ *      CONFIG_BT_GAP_AUTO_UPDATE_CONN_PARAMS overwrites Active (7.5ms/lat=0) back to
+ *      15ms/lat=30, and automatically restores Active params (bounded retry cap so strict
+ *      OS hosts are never spammed).
+ *   3. Still tracks ZMK's unified activity_state_changed (keys + IQS9151 trackpad) and
+ *      waits 2s after security_changed before touching connection parameters.
+ */
+
+#include <zephyr/kernel.h>
+#include <zephyr/init.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/hci.h>
+#if IS_ENABLED(CONFIG_BT_CTLR_SDC_LLPM)
+#include <sdc_hci_vs.h>
+#endif
+
+#include <zmk/event_manager.h>
+#include <zmk/events/activity_state_changed.h>
+
+LOG_MODULE_REGISTER(zmk_llpm, CONFIG_ZMK_LOG_LEVEL);
+
+#define IS_SPLIT_PERIPHERAL \
+	(IS_ENABLED(CONFIG_ZMK_SPLIT) && !IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL))
+
+#define MAX_ACTIVE_RESTORE_RETRIES 3
+
+#if IS_ENABLED(CONFIG_BT_CTLR_SDC_LLPM)
+static int enable_sdc_llpm(void)
+{
+	struct net_buf *buf = bt_hci_cmd_create(SDC_HCI_OPCODE_CMD_VS_LLPM_MODE_SET,
+						sizeof(sdc_hci_cmd_vs_llpm_mode_set_t));
+	if (!buf) {
+		return -ENOBUFS;
+	}
+	sdc_hci_cmd_vs_llpm_mode_set_t *cmd = net_buf_add(buf, sizeof(*cmd));
+	cmd->enable = 1;
+	int err = bt_hci_cmd_send_sync(SDC_HCI_OPCODE_CMD_VS_LLPM_MODE_SET, buf, NULL);
+	if (!err) {
+		LOG_INF("ZMK Level 3: SDC LLPM mode enabled");
+	}
+	return err;
+}
+#endif
+
+#if !IS_SPLIT_PERIPHERAL
+
+static struct bt_conn *tracked_conns[CONFIG_BT_MAX_CONN];
+static bool conn_ready[CONFIG_BT_MAX_CONN];
+static bool conn_is_idle[CONFIG_BT_MAX_CONN];
+static uint8_t active_restore_retries[CONFIG_BT_MAX_CONN];
+static bool system_is_idle;
+
+static void post_bond_work_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(post_bond_work, post_bond_work_handler);
+
+static int find_slot(struct bt_conn *conn)
+{
+	for (int i = 0; i < CONFIG_BT_MAX_CONN; i++) {
+		if (tracked_conns[i] == conn) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+static uint16_t target_active_interval_for_conn(struct bt_conn *conn)
+{
+#if IS_ENABLED(CONFIG_BT_CTLR_SDC_LLPM)
+	struct bt_conn_info info;
+	if (bt_conn_get_info(conn, &info) == 0 && info.role == BT_CONN_ROLE_CENTRAL) {
+		return CONFIG_LALADOCK_LLPM_SPLIT_INTERVAL_CODE; /* 0x0D02 = 2ms */
+	}
+	return CONFIG_LALADOCK_LLPM_HOST_INTERVAL_CODE; /* 0x0D01 = 1ms */
+#else
+	ARG_UNUSED(conn);
+	return 6; /* 7.5 ms (standard BLE minimum) */
+#endif
+}
+
+static void request_active_mode(int slot)
+{
+	struct bt_conn *conn = tracked_conns[slot];
+	if (!conn || !conn_ready[slot]) {
+		return;
+	}
+	uint16_t code = target_active_interval_for_conn(conn);
+	struct bt_le_conn_param param = {
+		.interval_min = code,
+		.interval_max = code,
+		.latency = 0,
+		.timeout = 400,
+	};
+	int err = bt_conn_le_param_update(conn, &param);
+	if (!err) {
+		conn_is_idle[slot] = false;
+		LOG_INF("LLPM slot %d -> ACTIVE (code=0x%04x lat=0)", slot, code);
+	} else if (err == -EALREADY) {
+		conn_is_idle[slot] = false;
+	}
+}
+
+static void request_idle_latency(int slot)
+{
+	struct bt_conn *conn = tracked_conns[slot];
+	if (!conn || !conn_ready[slot] || conn_is_idle[slot]) {
+		return;
+	}
+	struct bt_le_conn_param idle_param = {
+		.interval_min = CONFIG_LALADOCK_LLPM_IDLE_INTERVAL,
+		.interval_max = CONFIG_LALADOCK_LLPM_IDLE_INTERVAL,
+		.latency = CONFIG_LALADOCK_LLPM_IDLE_LATENCY,
+		.timeout = 400,
+	};
+	int err = bt_conn_le_param_update(conn, &idle_param);
+	if (!err) {
+		conn_is_idle[slot] = true;
+		LOG_INF("LLPM slot %d -> IDLE (int=%d lat=%d)", slot,
+			CONFIG_LALADOCK_LLPM_IDLE_INTERVAL, CONFIG_LALADOCK_LLPM_IDLE_LATENCY);
+	}
+}
+
+static void post_bond_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+	if (system_is_idle) {
+		return;
+	}
+	for (int i = 0; i < CONFIG_BT_MAX_CONN; i++) {
+		if (tracked_conns[i] && conn_ready[i]) {
+			request_active_mode(i);
+		}
+	}
+}
+
+static void on_connected(struct bt_conn *conn, uint8_t err)
+{
+	if (err) {
+		return;
+	}
+	for (int i = 0; i < CONFIG_BT_MAX_CONN; i++) {
+		if (!tracked_conns[i]) {
+			tracked_conns[i] = bt_conn_ref(conn);
+			conn_ready[i] = false;
+			conn_is_idle[i] = false;
+			active_restore_retries[i] = 0;
+			break;
+		}
+	}
+}
+
+static void on_security_changed(struct bt_conn *conn, bt_security_t level, enum bt_security_err err)
+{
+	if (err || level < BT_SECURITY_L2) {
+		return;
+	}
+	int slot = find_slot(conn);
+	if (slot >= 0) {
+		conn_ready[slot] = true;
+		active_restore_retries[slot] = 0;
+		/* Wait 2s after bonding/encryption so ZMK's own GATT discovery finishes cleanly */
+		k_work_reschedule(&post_bond_work, K_SECONDS(2));
+	}
+}
+
+static void on_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t latency, uint16_t timeout)
+{
+	ARG_UNUSED(timeout);
+	int slot = find_slot(conn);
+	if (slot < 0 || !conn_ready[slot]) {
+		return;
+	}
+	/*
+	 * If Zephyr's 5s BT_GAP_AUTO_UPDATE_CONN_PARAMS (or a host) degrades the link to
+	 * high latency while ZMK is ACTIVE, schedule a bounded restore back to Active mode.
+	 */
+	uint16_t target = target_active_interval_for_conn(conn);
+	if (!system_is_idle && (latency != 0 || interval > target)) {
+		if (active_restore_retries[slot] < MAX_ACTIVE_RESTORE_RETRIES) {
+			active_restore_retries[slot]++;
+			LOG_INF("LLPM slot %d degraded (int=%u lat=%u) while ACTIVE -> restoring (%u/%u)",
+				slot, interval, latency,
+				active_restore_retries[slot], MAX_ACTIVE_RESTORE_RETRIES);
+			k_work_reschedule(&post_bond_work, K_MSEC(400));
+		}
+	} else if (!system_is_idle && latency == 0 && interval == target) {
+		conn_is_idle[slot] = false;
+	}
+}
+
+static void on_disconnected(struct bt_conn *conn, uint8_t reason)
+{
+	ARG_UNUSED(reason);
+	int slot = find_slot(conn);
+	if (slot >= 0) {
+		bt_conn_unref(tracked_conns[slot]);
+		tracked_conns[slot] = NULL;
+		conn_ready[slot] = false;
+		conn_is_idle[slot] = false;
+		active_restore_retries[slot] = 0;
+	}
+}
+
+BT_CONN_CB_DEFINE(zmk_llpm_conn_cbs) = {
+	.connected = on_connected,
+	.security_changed = on_security_changed,
+	.le_param_updated = on_param_updated,
+	.disconnected = on_disconnected,
+};
+
+/* Follow ZMK's unified activity manager (covers BOTH keys AND IQS9151 trackpad!) */
+static int zmk_llpm_activity_listener(const zmk_event_t *eh)
+{
+	const struct zmk_activity_state_changed *act = as_zmk_activity_state_changed(eh);
+	if (!act) {
+		return ZMK_EV_EVENT_BUBBLE;
+	}
+	if (act->state == ZMK_ACTIVITY_ACTIVE) {
+		system_is_idle = false;
+		for (int i = 0; i < CONFIG_BT_MAX_CONN; i++) {
+			if (tracked_conns[i] && conn_ready[i]) {
+				active_restore_retries[i] = 0;
+				request_active_mode(i);
+			}
+		}
+	} else if (act->state == ZMK_ACTIVITY_IDLE) {
+		system_is_idle = true;
+		for (int i = 0; i < CONFIG_BT_MAX_CONN; i++) {
+			if (tracked_conns[i] && conn_ready[i]) {
+				request_idle_latency(i);
+			}
+		}
+	}
+	return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(zmk_llpm, zmk_llpm_activity_listener);
+ZMK_SUBSCRIPTION(zmk_llpm, zmk_activity_state_changed);
+
+#endif /* !IS_SPLIT_PERIPHERAL */
+
+static int zmk_llpm_sys_init(void)
+{
+#if IS_ENABLED(CONFIG_BT_CTLR_SDC_LLPM)
+	return enable_sdc_llpm();
+#elif IS_SPLIT_PERIPHERAL
+	LOG_INF("ZMK Level 3-Lite v3: Peripheral passive mode (Central controls Split params)");
+	return 0;
+#else
+	LOG_INF("ZMK Level 3-Lite v3: Central Dynamic Slave Latency + Auto-Restore ready");
+	return 0;
+#endif
+}
+
+SYS_INIT(zmk_llpm_sys_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);

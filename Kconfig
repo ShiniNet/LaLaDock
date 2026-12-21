@@ -1,0 +1,39 @@
+# LaLaDock — Unified ZMK Module Configuration
+
+config LALADOCK_LLPM
+	bool "Enable LaLaDock Low-Latency BLE Transport & Dynamic Slave Latency"
+	default n
+	depends on BT
+	help
+	  Negotiates 1-2ms BLE LLPM (when Nordic SoftDevice Controller is enabled)
+	  or 7.5ms + LE 2M PHY + Dynamic Slave Latency (15ms x Lat 40 on Idle)
+	  with Central-managed Split parameters and automatic active-mode recovery.
+
+if LALADOCK_LLPM
+
+config LALADOCK_LLPM_HOST_INTERVAL_CODE
+	hex "LLPM interval code for Central <-> Receiver link (0x0D01=1ms, 0x0D02=2ms)"
+	default 0x0D01
+
+config LALADOCK_LLPM_SPLIT_INTERVAL_CODE
+	hex "LLPM interval code for Peripheral <-> Central split link (0x0D02=2ms)"
+	default 0x0D02
+
+config LALADOCK_LLPM_IDLE_INTERVAL
+	int "Idle connection interval in 1.25ms units (12 = 15ms)"
+	default 12
+
+config LALADOCK_LLPM_IDLE_LATENCY
+	int "Idle peripheral latency (40 => ~600ms effective wakeup check)"
+	default 40
+
+endif # LALADOCK_LLPM
+
+config LALADOCK_TELEMETRY
+	bool "Enable LaLaDock Custom BLE GATT Telemetry Service"
+	default n
+	depends on BT
+	help
+	  Exposes a lightweight custom BLE GATT service alongside standard ZMK HID
+	  so the LaLaDock receiver/console can receive physical key positions,
+	  active layer state, and L/R battery levels.

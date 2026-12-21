@@ -1,0 +1,4 @@
+name: laladock
+build:
+  cmake: .
+  kconfig: Kconfig
