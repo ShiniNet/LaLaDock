@@ -39,6 +39,18 @@ LOG_MODULE_REGISTER(rx_hid, LOG_LEVEL_INF);
 #define REPORT_ID_CONSUMER 0x02
 #define REPORT_ID_MOUSE    0x03
 
+/* LaLaDock LLPM Control Characteristic UUID (matches LaLaDock/zmk/llpm) */
+#define LALADOCK_LLPM_CTRL_UUID_VAL \
+	BT_UUID_128_ENCODE(0x8f4e0002, 0x7c2a, 0x4b1e, 0x9d3a, 0x1a2b3c4d5e01)
+
+static const struct bt_uuid_128 laladock_llpm_ctrl_uuid =
+	BT_UUID_INIT_128(LALADOCK_LLPM_CTRL_UUID_VAL);
+
+/* RSSI QoS thresholds (dBm) & hysteresis counts (seconds) */
+#define QOS_RSSI_DEGRADE_DBM   (-82)
+#define QOS_RSSI_RECOVER_DBM   (-70)
+#define QOS_HYSTERESIS_SEC     5
+
 /*
  * ZMK-Compatible Composite USB HID Report Descriptor:
  *  - ID 1: 8-byte Keyboard (Usage 0x00..0xFF so LANG1 0x90 / LANG2 0x91 work on Windows!)
@@ -166,11 +178,24 @@ static bool usb_suspended;
 static bool remote_wakeup_enabled = true;
 static uint8_t smooth_scroll_mult = 0x00; /* Set by Windows via USB SET_REPORT (0xFF = 16x) */
 static uint16_t ble_feature_res_handle;   /* BLE HID Feature Report handle on ZMK keyboard */
+static uint16_t ble_llpm_ctrl_handle;     /* LaLaDock LLPM Control handle on ZMK keyboard */
 static int cursor_scale_pct = 100;        /* Optional cursor scale % (e.g. 100, 80, 70) */
 static int32_t scale_rem_x, scale_rem_y;
 
 static struct bt_conn *active_conn;
 static struct bt_gatt_write_params feature_write_params;
+
+/* BLE / QoS / Bond Mismatch State */
+static bool llpm_active;
+static bool llpm_handshake_sent;
+static bool qos_degraded;
+static uint8_t qos_poor_rssi_streak;
+static uint8_t qos_good_rssi_streak;
+static uint8_t current_phy = BT_GAP_LE_PHY_1M;
+static uint32_t kbd_reports_rx;
+static uint32_t mouse_reports_rx;
+static bool bond_mismatch_active;
+static bt_addr_le_t bond_mismatch_addr;
 
 static void feature_write_cb(struct bt_conn *conn, uint8_t err, struct bt_gatt_write_params *params)
 {
@@ -194,12 +219,33 @@ static void sync_smooth_scroll_to_kb(void)
 	}
 }
 
-static void smooth_scroll_sync_work_handler(struct k_work *work)
+static void send_llpm_handshake(bool enable)
+{
+	if (!active_conn || !ble_llpm_ctrl_handle) {
+		return;
+	}
+	uint8_t cmd = enable ? 0x01 : 0x00;
+	int err = bt_gatt_write_without_response(active_conn, ble_llpm_ctrl_handle, &cmd, 1, false);
+	if (!err) {
+		llpm_handshake_sent = enable;
+		LOG_INF("LaLaDock LLPM handshake sent (enable=%d, handle=0x%04x)",
+			enable ? 1 : 0, ble_llpm_ctrl_handle);
+	} else {
+		LOG_WRN("LaLaDock LLPM handshake failed (err=%d)", err);
+	}
+}
+
+static void post_discovery_sync_work_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);
-	sync_smooth_scroll_to_kb();
+	if (ble_feature_res_handle && smooth_scroll_mult != 0) {
+		sync_smooth_scroll_to_kb();
+	}
+	if (ble_llpm_ctrl_handle && !qos_degraded) {
+		send_llpm_handshake(true);
+	}
 }
-static K_WORK_DELAYABLE_DEFINE(smooth_scroll_sync_work, smooth_scroll_sync_work_handler);
+static K_WORK_DELAYABLE_DEFINE(post_discovery_sync_work, post_discovery_sync_work_handler);
 
 static void usb_status_cb(enum usb_dc_status_code status, const uint8_t *param)
 {
@@ -217,7 +263,7 @@ static void usb_status_cb(enum usb_dc_status_code status, const uint8_t *param)
 		k_sem_give(&usb_hid_tx_sem);
 		LOG_INF("USB active (status=%d)", status);
 		if (active_conn && ble_feature_res_handle && smooth_scroll_mult != 0) {
-			k_work_reschedule(&smooth_scroll_sync_work, K_MSEC(200));
+			k_work_reschedule(&post_discovery_sync_work, K_MSEC(200));
 		}
 		break;
 	case USB_DC_DISCONNECTED:
@@ -333,13 +379,6 @@ static void enqueue_usb_hid(uint8_t report_id, const uint8_t *payload, uint8_t p
 		LOG_WRN("USB HID queue full!");
 	}
 }
-
-/* BLE State */
-static bool llpm_active;
-static uint32_t kbd_reports_rx;
-static uint32_t mouse_reports_rx;
-static bool bond_mismatch_active;
-static bt_addr_le_t bond_mismatch_addr;
 
 struct scan_entry {
 	bt_addr_le_t addr;
@@ -513,17 +552,20 @@ static uint8_t hid_report_discover_cb(struct bt_conn *conn, const struct bt_gatt
 				      struct bt_gatt_discover_params *params)
 {
 	if (!attr) {
-		LOG_INF("HID Report discovery complete (found %d notify, feat_handle=0x%04x)",
-			found_report_count, ble_feature_res_handle);
+		LOG_INF("HID Report discovery complete (found %d notify, feat=0x%04x, llpm_ctrl=0x%04x)",
+			found_report_count, ble_feature_res_handle, ble_llpm_ctrl_handle);
 		subscribe_all_reports(conn);
-		if (ble_feature_res_handle && smooth_scroll_mult != 0) {
-			/* Delay 300ms so ATT TX buffers free up after 3x bt_gatt_subscribe */
-			k_work_reschedule(&smooth_scroll_sync_work, K_MSEC(300));
+		if ((ble_feature_res_handle && smooth_scroll_mult != 0) || ble_llpm_ctrl_handle) {
+			/* Delay 400ms so ATT TX buffers free up after bt_gatt_subscribe */
+			k_work_reschedule(&post_discovery_sync_work, K_MSEC(400));
 		}
 		return BT_GATT_ITER_STOP;
 	}
 	const struct bt_gatt_chrc *chrc = attr->user_data;
-	if (chrc && bt_uuid_cmp(chrc->uuid, BT_UUID_HIDS_REPORT) == 0) {
+	if (!chrc) {
+		return BT_GATT_ITER_CONTINUE;
+	}
+	if (bt_uuid_cmp(chrc->uuid, BT_UUID_HIDS_REPORT) == 0) {
 		if (chrc->properties & BT_GATT_CHRC_NOTIFY) {
 			for (int i = 0; i < found_report_count; i++) {
 				if (found_report_val_handles[i] == chrc->value_handle) {
@@ -542,6 +584,9 @@ static uint8_t hid_report_discover_cb(struct bt_conn *conn, const struct bt_gatt
 			LOG_INF("Found HID Feature Report (Smooth Scroll) handle=0x%04x",
 				ble_feature_res_handle);
 		}
+	} else if (bt_uuid_cmp(chrc->uuid, &laladock_llpm_ctrl_uuid.uuid) == 0) {
+		ble_llpm_ctrl_handle = chrc->value_handle;
+		LOG_INF("Found LaLaDock LLPM Control handle=0x%04x", ble_llpm_ctrl_handle);
 	}
 	return BT_GATT_ITER_CONTINUE;
 }
@@ -550,6 +595,8 @@ static void start_hid_discovery(struct bt_conn *conn)
 {
 	found_report_count = 0;
 	ble_feature_res_handle = 0;
+	ble_llpm_ctrl_handle = 0;
+	llpm_handshake_sent = false;
 	memset(&disc_params, 0, sizeof(disc_params));
 	disc_params.uuid = NULL;
 	disc_params.func = hid_report_discover_cb;
@@ -557,7 +604,7 @@ static void start_hid_discovery(struct bt_conn *conn)
 	disc_params.end_handle = BT_ATT_LAST_ATTRIBUTE_HANDLE;
 	disc_params.type = BT_GATT_DISCOVER_CHARACTERISTIC;
 	int err = bt_gatt_discover(conn, &disc_params);
-	LOG_INF("Starting BLE HID Report (0x2A4D) discovery (err=%d)...", err);
+	LOG_INF("Starting BLE HID & LaLaDock GATT discovery (err=%d)...", err);
 }
 
 struct ad_parse_ctx {
@@ -687,6 +734,10 @@ static void connected(struct bt_conn *conn, uint8_t err)
 	}
 	LOG_INF("Connected! Elevating security (SMP Bonding) + LE 2M PHY...");
 	hid_discovery_started = false;
+	qos_degraded = false;
+	qos_poor_rssi_streak = 0;
+	qos_good_rssi_streak = 0;
+	current_phy = BT_GAP_LE_PHY_1M;
 	bt_conn_set_security(conn, BT_SECURITY_L2);
 	const struct bt_conn_le_phy_param phy_2m = {
 		.options = BT_CONN_LE_PHY_OPT_NONE,
@@ -700,7 +751,7 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
 {
 	ARG_UNUSED(conn);
 	LOG_WRN("Disconnected (reason 0x%02x)", reason);
-	k_work_cancel_delayable(&smooth_scroll_sync_work);
+	k_work_cancel_delayable(&post_discovery_sync_work);
 	/* Release ALL keys/buttons/media cleanly on disconnect so nothing ever sticks! */
 	uint8_t zero_kbd[8] = { 0 };
 	uint8_t zero_cons[12] = { 0 };
@@ -714,7 +765,13 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
 		active_conn = NULL;
 	}
 	llpm_active = false;
+	llpm_handshake_sent = false;
+	ble_llpm_ctrl_handle = 0;
+	ble_feature_res_handle = 0;
 	hid_discovery_started = false;
+	qos_degraded = false;
+	qos_poor_rssi_streak = 0;
+	qos_good_rssi_streak = 0;
 	start_scan(false);
 }
 
@@ -758,6 +815,8 @@ static void security_changed(struct bt_conn *conn, bt_security_t level, enum bt_
 
 static void on_phy_updated(struct bt_conn *conn, struct bt_conn_le_phy_info *param)
 {
+	ARG_UNUSED(conn);
+	current_phy = param->tx_phy;
 	LOG_INF("PHY updated: TX=%u RX=%u (2=LE 2M)", param->tx_phy, param->rx_phy);
 }
 
@@ -774,6 +833,57 @@ BT_CONN_CB_DEFINE(conn_cbs) = {
 	.le_phy_updated = on_phy_updated,
 	.le_param_updated = on_param_updated,
 };
+
+/* Periodic RSSI QoS Watch: fallback to 1M PHY on sustained weak RF, recover to 2M when strong */
+static void qos_monitor_tick(void)
+{
+	if (!active_conn || !hid_discovery_started) {
+		return;
+	}
+	int8_t rssi = 127;
+	if (read_conn_rssi(active_conn, &rssi) != 0 || rssi == 127) {
+		return;
+	}
+	if (!qos_degraded) {
+		if (rssi <= QOS_RSSI_DEGRADE_DBM) {
+			if (++qos_poor_rssi_streak >= QOS_HYSTERESIS_SEC) {
+				qos_degraded = true;
+				qos_poor_rssi_streak = 0;
+				qos_good_rssi_streak = 0;
+				LOG_WRN("[QOS_FALLBACK] Weak RF (RSSI=%d dBm) -> falling back to 1M PHY / 7.5ms",
+					rssi);
+				send_llpm_handshake(false);
+				const struct bt_conn_le_phy_param phy_1m = {
+					.options = BT_CONN_LE_PHY_OPT_NONE,
+					.pref_tx_phy = BT_GAP_LE_PHY_1M,
+					.pref_rx_phy = BT_GAP_LE_PHY_1M,
+				};
+				bt_conn_le_phy_update(active_conn, &phy_1m);
+			}
+		} else {
+			qos_poor_rssi_streak = 0;
+		}
+	} else {
+		if (rssi >= QOS_RSSI_RECOVER_DBM) {
+			if (++qos_good_rssi_streak >= QOS_HYSTERESIS_SEC) {
+				qos_degraded = false;
+				qos_good_rssi_streak = 0;
+				qos_poor_rssi_streak = 0;
+				LOG_INF("[QOS_RECOVER] RF strong (RSSI=%d dBm) -> restoring 2M PHY / LLPM",
+					rssi);
+				const struct bt_conn_le_phy_param phy_2m = {
+					.options = BT_CONN_LE_PHY_OPT_NONE,
+					.pref_tx_phy = BT_GAP_LE_PHY_2M,
+					.pref_rx_phy = BT_GAP_LE_PHY_2M,
+				};
+				bt_conn_le_phy_update(active_conn, &phy_2m);
+				send_llpm_handshake(true);
+			}
+		} else {
+			qos_good_rssi_streak = 0;
+		}
+	}
+}
 
 /* Shell Commands */
 static int cmd_scan(const struct shell *sh, size_t argc, char **argv)
@@ -847,9 +957,10 @@ static int cmd_stats(const struct shell *sh, size_t argc, char **argv)
 	ARG_UNUSED(argc); ARG_UNUSED(argv);
 	int8_t rssi = 127;
 	read_conn_rssi(active_conn, &rssi);
-	shell_print(sh, "STATS rx_cen=%u lost_cen=0 rx_per=%u lost_per=0 connected=%d llpm=%d rssi=%d mismatch=%d susp=%d",
+	shell_print(sh, "STATS rx_cen=%u lost_cen=0 rx_per=%u lost_per=0 connected=%d llpm=%d rssi=%d phy=%u qos_deg=%d mismatch=%d susp=%d",
 		    kbd_reports_rx, mouse_reports_rx, active_conn ? 1 : 0, llpm_active ? 1 : 0,
-		    rssi, bond_mismatch_active ? 1 : 0, usb_suspended ? 1 : 0);
+		    rssi, current_phy, qos_degraded ? 1 : 0, bond_mismatch_active ? 1 : 0,
+		    usb_suspended ? 1 : 0);
 	return 0;
 }
 
@@ -941,6 +1052,7 @@ int main(void)
 		if (wdt && wdt_channel >= 0) {
 			wdt_feed(wdt, wdt_channel);
 		}
+		qos_monitor_tick();
 		k_sleep(K_SECONDS(1));
 	}
 	return 0;

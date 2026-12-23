@@ -18,6 +18,8 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/gatt.h>
+#include <zephyr/bluetooth/uuid.h>
 #include <zephyr/bluetooth/hci.h>
 #if IS_ENABLED(CONFIG_BT_CTLR_SDC_LLPM)
 #include <sdc_hci_vs.h>
@@ -42,6 +44,12 @@ LOG_MODULE_REGISTER(zmk_llpm, CONFIG_ZMK_LOG_LEVEL);
 
 #define MAX_ACTIVE_RESTORE_RETRIES 3
 
+/* LaLaDock LLPM Handshake Service & Control Characteristic UUIDs */
+#define LALADOCK_LLPM_SVC_UUID_VAL \
+	BT_UUID_128_ENCODE(0x8f4e0001, 0x7c2a, 0x4b1e, 0x9d3a, 0x1a2b3c4d5e01)
+#define LALADOCK_LLPM_CTRL_UUID_VAL \
+	BT_UUID_128_ENCODE(0x8f4e0002, 0x7c2a, 0x4b1e, 0x9d3a, 0x1a2b3c4d5e01)
+
 #if IS_ENABLED(CONFIG_BT_CTLR_SDC_LLPM)
 static int enable_sdc_llpm(void)
 {
@@ -65,6 +73,7 @@ static int enable_sdc_llpm(void)
 static struct bt_conn *tracked_conns[CONFIG_BT_MAX_CONN];
 static bool conn_ready[CONFIG_BT_MAX_CONN];
 static bool conn_is_idle[CONFIG_BT_MAX_CONN];
+static bool conn_is_laladock[CONFIG_BT_MAX_CONN];
 static uint8_t active_restore_retries[CONFIG_BT_MAX_CONN];
 static bool system_is_idle;
 
@@ -81,16 +90,26 @@ static int find_slot(struct bt_conn *conn)
 	return -1;
 }
 
-static uint16_t target_active_interval_for_conn(struct bt_conn *conn)
+static uint16_t target_active_interval_for_slot(int slot)
 {
+	struct bt_conn *conn = tracked_conns[slot];
 #if IS_ENABLED(CONFIG_BT_CTLR_SDC_LLPM)
 	struct bt_conn_info info;
-	if (bt_conn_get_info(conn, &info) == 0 && info.role == BT_CONN_ROLE_CENTRAL) {
-		return CONFIG_LALADOCK_LLPM_SPLIT_INTERVAL_CODE; /* 0x0D02 = 2ms */
+	if (conn && bt_conn_get_info(conn, &info) == 0) {
+		if (info.role == BT_CONN_ROLE_CENTRAL) {
+			/* Split link (Central -> Peripheral) */
+			return CONFIG_LALADOCK_LLPM_SPLIT_INTERVAL_CODE;
+		}
+		if (conn_is_laladock[slot]) {
+			/* Authenticated LaLaDock Receiver host link */
+			return CONFIG_LALADOCK_LLPM_HOST_INTERVAL_CODE;
+		}
 	}
-	return CONFIG_LALADOCK_LLPM_HOST_INTERVAL_CODE; /* 0x0D01 = 1ms */
+	/* Standard BLE host (phone / tablet / PC): NEVER send proprietary LLPM codes */
+	return 6; /* 7.5 ms (standard BLE minimum) */
 #else
 	ARG_UNUSED(conn);
+	ARG_UNUSED(slot);
 	return 6; /* 7.5 ms (standard BLE minimum) */
 #endif
 }
@@ -101,7 +120,7 @@ static void request_active_mode(int slot)
 	if (!conn || !conn_ready[slot]) {
 		return;
 	}
-	uint16_t code = target_active_interval_for_conn(conn);
+	uint16_t code = target_active_interval_for_slot(slot);
 	struct bt_le_conn_param param = {
 		.interval_min = code,
 		.interval_max = code,
@@ -111,7 +130,8 @@ static void request_active_mode(int slot)
 	int err = bt_conn_le_param_update(conn, &param);
 	if (!err) {
 		conn_is_idle[slot] = false;
-		LOG_INF("LLPM slot %d -> ACTIVE (code=0x%04x lat=0)", slot, code);
+		LOG_INF("LLPM slot %d -> ACTIVE (code=0x%04x lat=0 laladock=%d)",
+			slot, code, conn_is_laladock[slot] ? 1 : 0);
 	} else if (err == -EALREADY) {
 		conn_is_idle[slot] = false;
 	}
@@ -137,6 +157,41 @@ static void request_idle_latency(int slot)
 	}
 }
 
+/* GATT write handler: LaLaDock receiver writes 0x01 to authorize LLPM, 0x00 to fallback to 7.5ms */
+static struct bt_uuid_128 llpm_svc_uuid = BT_UUID_INIT_128(LALADOCK_LLPM_SVC_UUID_VAL);
+static struct bt_uuid_128 llpm_ctrl_uuid = BT_UUID_INIT_128(LALADOCK_LLPM_CTRL_UUID_VAL);
+
+static ssize_t llpm_ctrl_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
+			       const void *buf, uint16_t len, uint16_t offset, uint8_t flags)
+{
+	ARG_UNUSED(attr);
+	ARG_UNUSED(flags);
+	if (offset != 0 || len < 1) {
+		return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+	}
+	uint8_t cmd = ((const uint8_t *)buf)[0];
+	int slot = find_slot(conn);
+	if (slot >= 0) {
+		bool enable = (cmd != 0);
+		conn_is_laladock[slot] = enable;
+		active_restore_retries[slot] = 0;
+		LOG_INF("LaLaDock LLPM handshake slot %d: %s",
+			slot, enable ? "ENABLED (LLPM authorized)" : "FALLBACK (7.5ms safe mode)");
+		if (conn_ready[slot] && !system_is_idle) {
+			request_active_mode(slot);
+		}
+	}
+	return len;
+}
+
+BT_GATT_SERVICE_DEFINE(laladock_llpm_svc,
+	BT_GATT_PRIMARY_SERVICE(&llpm_svc_uuid),
+	BT_GATT_CHARACTERISTIC(&llpm_ctrl_uuid.uuid,
+			       BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP,
+			       BT_GATT_PERM_WRITE_ENCRYPT,
+			       NULL, llpm_ctrl_write, NULL),
+);
+
 static void post_bond_work_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);
@@ -160,6 +215,7 @@ static void on_connected(struct bt_conn *conn, uint8_t err)
 			tracked_conns[i] = bt_conn_ref(conn);
 			conn_ready[i] = false;
 			conn_is_idle[i] = false;
+			conn_is_laladock[i] = false;
 			active_restore_retries[i] = 0;
 			break;
 		}
@@ -191,12 +247,13 @@ static void on_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t l
 	 * If Zephyr's 5s BT_GAP_AUTO_UPDATE_CONN_PARAMS (or a host) degrades the link to
 	 * high latency while ZMK is ACTIVE, schedule a bounded restore back to Active mode.
 	 */
-	uint16_t target = target_active_interval_for_conn(conn);
-	if (!system_is_idle && (latency != 0 || interval > target)) {
+	uint16_t target = target_active_interval_for_slot(slot);
+	bool interval_mismatch = (target >= 0x0D01) ? (interval != target) : (interval > target);
+	if (!system_is_idle && (latency != 0 || interval_mismatch)) {
 		if (active_restore_retries[slot] < MAX_ACTIVE_RESTORE_RETRIES) {
 			active_restore_retries[slot]++;
-			LOG_INF("LLPM slot %d degraded (int=%u lat=%u) while ACTIVE -> restoring (%u/%u)",
-				slot, interval, latency,
+			LOG_INF("LLPM slot %d degraded (int=0x%04x lat=%u, want 0x%04x) while ACTIVE -> restoring (%u/%u)",
+				slot, interval, latency, target,
 				active_restore_retries[slot], MAX_ACTIVE_RESTORE_RETRIES);
 			k_work_reschedule(&post_bond_work, K_MSEC(400));
 		}
@@ -214,6 +271,7 @@ static void on_disconnected(struct bt_conn *conn, uint8_t reason)
 		tracked_conns[slot] = NULL;
 		conn_ready[slot] = false;
 		conn_is_idle[slot] = false;
+		conn_is_laladock[slot] = false;
 		active_restore_retries[slot] = 0;
 	}
 }
