@@ -1,5 +1,7 @@
 # LaLaDock — Unified ZMK Module Configuration
 
+rsource "zmk/sdc/Kconfig"
+
 config LALADOCK_LLPM
 	bool "Enable LaLaDock Low-Latency BLE Transport & Dynamic Slave Latency"
 	default n

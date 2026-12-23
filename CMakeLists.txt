@@ -1,3 +1,5 @@
+add_subdirectory(zmk/sdc)
+
 if(CONFIG_LALADOCK_LLPM)
   target_sources(app PRIVATE zmk/llpm/src/llpm_transport.c)
 endif()

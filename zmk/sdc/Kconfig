@@ -1,0 +1,219 @@
+# LaLaDock — Nordic SoftDevice Controller (SDC) + MPSL Integration for Zephyr 4.1.x
+
+config MULTITHREADING_LOCK
+	bool
+	help
+	  Enable APIs for ensuring threadsafe operation with MPSL/SDC.
+
+if MPSL
+
+config MPSL_THREAD_COOP_PRIO
+	int
+	default BT_CTLR_SDC_RX_PRIO if BT_LL_SOFTDEVICE
+	default 8
+
+config MPSL_WORK_STACK_SIZE
+	int "MPSL work queue stack size"
+	default 1024
+
+config MPSL_TIMESLOT_SESSION_COUNT
+	int "Number of MPSL timeslot sessions"
+	default 0
+
+if SOC_FLASH_NRF || SOC_FLASH_NRF_RRAM
+
+choice SOC_FLASH_NRF_RADIO_SYNC_CHOICE
+	default SOC_FLASH_NRF_RADIO_SYNC_MPSL if MPSL
+
+config SOC_FLASH_NRF_RADIO_SYNC_MPSL
+	bool "Nordic nRFx flash driver synchronized using MPSL"
+	depends on MPSL
+	help
+	  Synchronize internal flash write/erase operations with MPSL timeslots
+	  so NVS/SMP bonding writes never stall radio IRQs and trigger MPSL asserts.
+
+endchoice
+
+endif
+
+config SOC_FLASH_NRF_RADIO_SYNC_MPSL_TIMESLOT_SESSION_COUNT
+	int
+	default 1 if SOC_FLASH_NRF_RADIO_SYNC_MPSL
+	default 0
+
+config MPSL_ASSERT_HANDLER
+	bool "Application defined MPSL assertion handler"
+	default n
+
+config MPSL_DYNAMIC_INTERRUPTS
+	bool "Use direct dynamic interrupts for MPSL IRQ handlers"
+	default n
+
+config MPSL_LOW_PRIO_IRQN
+	int
+	default 25 if SOC_SERIES_NRF52X
+
+config MPSL_HFCLK_LATENCY
+	int "MPSL HFCLK ramp-up latency in microseconds"
+	default 1400
+
+config MPSL_USE_ZEPHYR_PM
+	bool
+	default n
+
+module = MPSL
+module-str = MPSL
+source "subsys/logging/Kconfig.template.log_config"
+
+endif # MPSL
+
+config BT_LL_SOFTDEVICE
+	bool "Nordic SoftDevice Controller Link Layer (Zephyr 4.1 bridge)"
+	depends on BT && SOC_SERIES_NRF52X
+	depends on DT_HAS_NORDIC_BT_HCI_SDC_ENABLED
+	select HAS_BT_CTLR
+	select MPSL
+	select ZERO_LATENCY_IRQS
+	select CLOCK_CONTROL_NRF_FORCE_ALT
+	select BT_CONN_PARAM_ANY
+	select BT_CTLR_CRYPTO_SUPPORT
+	select BT_CTLR_ENTROPY_SUPPORT
+	select BT_CTLR_LE_ENC_SUPPORT
+	select BT_CTLR_EXT_REJ_IND_SUPPORT
+	select BT_CTLR_PRIVACY_SUPPORT
+	select BT_CTLR_EXT_SCAN_FP_SUPPORT
+	select BT_CTLR_PHY_UPDATE_SUPPORT
+	select BT_CTLR_CHAN_SEL_2_SUPPORT
+	select BT_CTLR_CONN_RSSI_SUPPORT
+	select BT_CTLR_DATA_LEN_UPDATE_SUPPORT
+	select BT_CTLR_PHY_2M_SUPPORT
+	select BT_HAS_HCI_VS
+	select BT_LL_SOFTDEVICE_HEADERS_INCLUDE
+	select BT_LL_SOFTDEVICE_BUILD_TYPE_LIB
+	help
+	  Use Nordic SoftDevice Controller (sdk-nrfxlib) on Zephyr 4.1.x,
+	  enabling 1-2ms BLE LLPM alongside ZMK.
+
+if BT_LL_SOFTDEVICE
+
+config BT_LL_SOFTDEVICE_BUILD_TYPE_LIB
+	bool
+
+config BT_LL_SOFTDEVICE_HEADERS_INCLUDE
+	bool
+
+config BT_LL_SOFTDEVICE_PERIPHERAL
+	bool
+	default y if BT_PERIPHERAL && !BT_CENTRAL && !BT_OBSERVER && !BT_CTLR_SDC_LLPM
+
+config BT_LL_SOFTDEVICE_CENTRAL
+	bool
+	default y if BT_CENTRAL && !BT_PERIPHERAL && !BT_BROADCASTER && !BT_CTLR_SDC_LLPM
+
+config BT_LL_SOFTDEVICE_MULTIROLE
+	bool
+	default y if !BT_LL_SOFTDEVICE_PERIPHERAL && !BT_LL_SOFTDEVICE_CENTRAL
+
+config BT_CTLR_SDC_LLPM
+	bool "Nordic Low Latency Packet Mode (1-2ms BLE)"
+	default y
+	help
+	  Enables 1-2ms connection intervals on LE 2M PHY via SDC HCI VS command.
+
+config BT_CTLR_SDC_PERIPHERAL_COUNT
+	int "Maximum concurrent peripheral links in SDC"
+	default 4 if BT_PERIPHERAL && BT_CENTRAL && BT_MAX_CONN >= 5
+	default 3 if BT_PERIPHERAL && BT_CENTRAL && BT_MAX_CONN = 4
+	default 2 if BT_PERIPHERAL && BT_CENTRAL && BT_MAX_CONN = 3
+	default 1 if BT_PERIPHERAL
+	default 0
+
+config BT_CTLR_SDC_MAX_CONN_EVENT_LEN_DEFAULT
+	int "Default max connection event length (us)"
+	default 7500
+
+config BT_CTLR_SDC_CONN_EVENT_EXTEND_DEFAULT
+	bool "Enable connection event length extension by default"
+	default y
+
+config BT_CTLR_SDC_CENTRAL_ACL_EVENT_SPACING_DEFAULT
+	int "Default central ACL event spacing (us)"
+	default 7500
+
+config BT_CTLR_SDC_TX_PACKET_COUNT
+	int "SDC TX packet count per connection"
+	default 6
+
+config BT_CTLR_SDC_RX_PACKET_COUNT
+	int "SDC RX packet count per connection"
+	default 4
+
+config BT_CTLR_SDC_SCAN_BUFFER_COUNT
+	int "SDC scanner buffer count"
+	default 3
+
+config BT_CTLR_FAL_SIZE
+	int "SDC Filter Accept List size"
+	default 8
+
+config BT_SDC_ADDITIONAL_MEMORY
+	int "Additional memory reserved for SDC"
+	default 0
+
+config BT_CTLR_SDC_PERIODIC_SYNC_BUFFER_COUNT
+	int
+	default 2
+
+config BT_CTLR_SDC_PERIODIC_ADV_EVENT_LEN_DEFAULT
+	int
+	default 7500
+
+config BT_CTLR_SDC_BIG_RESERVED_TIME_US
+	int
+	default 0
+
+config BT_CTLR_SDC_CIG_RESERVED_TIME_US
+	int
+	default 0
+
+config BT_CTLR_SDC_CIS_SUBEVENT_LENGTH_US
+	int
+	default 0
+
+config BT_CTLR_SDC_ALLOW_PARALLEL_SCANNING_AND_INITIATING
+	bool
+	default n
+
+config BT_CTLR_SDC_QOS_CHANNEL_SURVEY
+	bool
+	default n
+
+config BT_CTLR_SDC_LE_POWER_CLASS_1
+	bool
+	default n
+
+config BT_CTLR_SDC_SILENCE_UNEXPECTED_MSG_TYPE
+	bool
+	default n
+
+config BT_CTLR_SDC_EVENT_TRIGGER
+	bool
+	default n
+
+config BT_CTLR_SDC_CONN_ANCHOR_POINT_REPORT
+	bool
+	default n
+
+config BT_CTLR_SDC_RX_PRIO
+	int
+	default BT_DRIVER_RX_HIGH_PRIO
+
+config BT_CTLR_SDC_RX_STACK_SIZE
+	int
+	default 1536
+
+config BT_UNINIT_MPSL_ON_DISABLE
+	bool
+	default n
+
+endif # BT_LL_SOFTDEVICE

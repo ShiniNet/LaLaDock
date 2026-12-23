@@ -1,0 +1,3 @@
+&bt_hci_controller {
+	compatible = "nordic,bt-hci-sdc";
+};

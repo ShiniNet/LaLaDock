@@ -1,0 +1,4 @@
+name: laladock-sdc
+append:
+  EXTRA_DTC_OVERLAY_FILE: laladock-sdc.overlay
+  EXTRA_CONF_FILE: laladock-sdc.conf
