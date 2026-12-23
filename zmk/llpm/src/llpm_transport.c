@@ -34,6 +34,12 @@
 
 #include <zmk/event_manager.h>
 #include <zmk/events/activity_state_changed.h>
+#if !IS_ENABLED(CONFIG_ZMK_SPLIT) || IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+#if IS_ENABLED(CONFIG_ZMK_BLE)
+#include <zmk/ble.h>
+#include <zmk/events/ble_active_profile_changed.h>
+#endif
+#endif
 #if IS_ENABLED(CONFIG_ZMK_PM_SOFT_OFF)
 #include <zmk/pm.h>
 #endif
@@ -61,9 +67,6 @@ static int enable_sdc_llpm(void)
 	if (sdc_llpm_enabled) {
 		return 0;
 	}
-	if (!bt_is_ready()) {
-		return -EAGAIN;
-	}
 	struct net_buf *buf = bt_hci_cmd_create(SDC_HCI_OPCODE_CMD_VS_LLPM_MODE_SET,
 						sizeof(sdc_hci_cmd_vs_llpm_mode_set_t));
 	if (!buf) {
@@ -84,8 +87,8 @@ static int enable_sdc_llpm(void)
 static void sdc_llpm_init_work_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);
-	if (enable_sdc_llpm() == -EAGAIN) {
-		k_work_reschedule(&sdc_llpm_init_work, K_MSEC(200));
+	if (!sdc_llpm_enabled && enable_sdc_llpm() != 0) {
+		k_work_reschedule(&sdc_llpm_init_work, K_MSEC(10));
 	}
 }
 #endif
@@ -110,6 +113,34 @@ static int find_slot(struct bt_conn *conn)
 		}
 	}
 	return -1;
+}
+
+static bool is_slot_active_target(int slot)
+{
+	struct bt_conn *conn = tracked_conns[slot];
+	if (!conn) {
+		return false;
+	}
+	struct bt_conn_info info;
+	if (bt_conn_get_info(conn, &info) != 0) {
+		return true;
+	}
+	/* Split link (Central -> Peripheral) is always active when keyboard is active */
+	if (info.role == BT_CONN_ROLE_CENTRAL) {
+		return true;
+	}
+#if IS_ENABLED(CONFIG_ZMK_BLE)
+	/*
+	 * Host link (Peripheral -> Host/Receiver): ONLY keep the currently selected
+	 * ZMK BLE profile in ACTIVE (2ms / 7.5ms) mode. Inactive background host
+	 * connections stay in IDLE (15ms, lat=40) so they never starve Split + active Host.
+	 */
+	bt_addr_le_t *active_addr = zmk_ble_active_profile_addr();
+	if (active_addr && bt_addr_le_cmp(active_addr, bt_conn_get_dst(conn)) != 0) {
+		return false;
+	}
+#endif
+	return true;
 }
 
 static uint16_t target_active_interval_for_slot(int slot)
@@ -171,10 +202,11 @@ static void request_active_mode(int slot)
 			conn_is_idle[slot] = false;
 			LOG_INF("LLPM slot %d -> ACTIVE via VS_CONN_UPDATE (%uus lat=0)",
 				slot, (unsigned)((code - 0x0D00) * 1000U));
-		} else {
-			LOG_WRN("LLPM slot %d VS_CONN_UPDATE failed (err=%d)", slot, err);
+			return;
 		}
-		return;
+		LOG_WRN("LLPM slot %d VS_CONN_UPDATE failed (err=%d) -> fallback to 7.5ms",
+			slot, err);
+		code = 6;
 	}
 #endif
 
@@ -214,6 +246,18 @@ static void request_idle_latency(int slot)
 	}
 }
 
+static void apply_slot_mode(int slot)
+{
+	if (!tracked_conns[slot] || !conn_ready[slot]) {
+		return;
+	}
+	if (!system_is_idle && is_slot_active_target(slot)) {
+		request_active_mode(slot);
+	} else {
+		request_idle_latency(slot);
+	}
+}
+
 /* GATT write handler: LaLaDock receiver writes 0x01 to authorize LLPM, 0x00 to fallback to 7.5ms */
 static struct bt_uuid_128 llpm_svc_uuid = BT_UUID_INIT_128(LALADOCK_LLPM_SVC_UUID_VAL);
 static struct bt_uuid_128 llpm_ctrl_uuid = BT_UUID_INIT_128(LALADOCK_LLPM_CTRL_UUID_VAL);
@@ -234,8 +278,8 @@ static ssize_t llpm_ctrl_write(struct bt_conn *conn, const struct bt_gatt_attr *
 		active_restore_retries[slot] = 0;
 		LOG_INF("LaLaDock LLPM handshake slot %d: %s",
 			slot, enable ? "ENABLED (LLPM authorized)" : "FALLBACK (7.5ms safe mode)");
-		if (conn_ready[slot] && !system_is_idle) {
-			request_active_mode(slot);
+		if (conn_ready[slot]) {
+			apply_slot_mode(slot);
 		}
 	}
 	return len;
@@ -252,12 +296,9 @@ BT_GATT_SERVICE_DEFINE(laladock_llpm_svc,
 static void post_bond_work_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);
-	if (system_is_idle) {
-		return;
-	}
 	for (int i = 0; i < CONFIG_BT_MAX_CONN; i++) {
 		if (tracked_conns[i] && conn_ready[i]) {
-			request_active_mode(i);
+			apply_slot_mode(i);
 		}
 	}
 }
@@ -308,8 +349,9 @@ static void on_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t l
 	 * high latency while ZMK is ACTIVE, schedule a bounded restore back to Active mode.
 	 */
 	uint16_t target = target_active_interval_for_slot(slot);
+	bool want_active = !system_is_idle && is_slot_active_target(slot);
 	bool interval_mismatch = (target >= 0x0D01) ? (interval != target) : (interval > target);
-	if (!system_is_idle && (latency != 0 || interval_mismatch)) {
+	if (want_active && (latency != 0 || interval_mismatch)) {
 		if (active_restore_retries[slot] < MAX_ACTIVE_RESTORE_RETRIES) {
 			active_restore_retries[slot]++;
 			LOG_INF("LLPM slot %d degraded (int=0x%04x lat=%u, want 0x%04x) while ACTIVE -> restoring (%u/%u)",
@@ -317,7 +359,7 @@ static void on_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t l
 				active_restore_retries[slot], MAX_ACTIVE_RESTORE_RETRIES);
 			k_work_reschedule(&post_bond_work, K_MSEC(400));
 		}
-	} else if (!system_is_idle && latency == 0 && interval == target) {
+	} else if (want_active && latency == 0 && interval == target) {
 		conn_is_idle[slot] = false;
 	}
 }
@@ -355,7 +397,7 @@ static int zmk_llpm_activity_listener(const zmk_event_t *eh)
 		for (int i = 0; i < CONFIG_BT_MAX_CONN; i++) {
 			if (tracked_conns[i] && conn_ready[i]) {
 				active_restore_retries[i] = 0;
-				request_active_mode(i);
+				apply_slot_mode(i);
 			}
 		}
 	} else if (act->state == ZMK_ACTIVITY_IDLE) {
@@ -371,6 +413,23 @@ static int zmk_llpm_activity_listener(const zmk_event_t *eh)
 
 ZMK_LISTENER(zmk_llpm, zmk_llpm_activity_listener);
 ZMK_SUBSCRIPTION(zmk_llpm, zmk_activity_state_changed);
+
+#if IS_ENABLED(CONFIG_ZMK_BLE)
+static int zmk_llpm_profile_listener(const zmk_event_t *eh)
+{
+	ARG_UNUSED(eh);
+	for (int i = 0; i < CONFIG_BT_MAX_CONN; i++) {
+		if (tracked_conns[i] && conn_ready[i]) {
+			active_restore_retries[i] = 0;
+			apply_slot_mode(i);
+		}
+	}
+	return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(zmk_llpm_prof, zmk_llpm_profile_listener);
+ZMK_SUBSCRIPTION(zmk_llpm_prof, zmk_ble_active_profile_changed);
+#endif
 
 #else /* IS_SPLIT_PERIPHERAL */
 
@@ -426,9 +485,19 @@ static int zmk_llpm_sys_init(void)
 			K_SECONDS(CONFIG_LALADOCK_PERIPHERAL_DISCONNECT_SLEEP_SEC));
 #endif
 #if IS_ENABLED(CONFIG_BT_CTLR_SDC_LLPM)
-	k_work_schedule(&sdc_llpm_init_work, K_MSEC(200));
-	LOG_INF("ZMK Level 3 v4: SDC LLPM init scheduled (%s)",
-		IS_SPLIT_PERIPHERAL ? "Peripheral passive + LiPo failsafe" : "Central host-gated LLPM");
+	/*
+	 * CRITICAL: SDC_HCI_OPCODE_CMD_VS_LLPM_MODE_SET MUST be called AFTER bt_enable()
+	 * (CONFIG_ZMK_BLE_INIT_PRIORITY) and BEFORE any BLE connection is established!
+	 * Calling it synchronously at CONFIG_ZMK_BLE_INIT_PRIORITY + 1 guarantees it runs
+	 * right after bt_enable(NULL) and before ZMK starts advertising/scanning.
+	 */
+	int err = enable_sdc_llpm();
+	if (err != 0) {
+		k_work_schedule(&sdc_llpm_init_work, K_MSEC(10));
+	}
+	LOG_INF("ZMK Level 3 v4: SDC LLPM init (%s, err=%d)",
+		IS_SPLIT_PERIPHERAL ? "Peripheral passive + LiPo failsafe" : "Central host-gated LLPM",
+		err);
 	return 0;
 #elif IS_SPLIT_PERIPHERAL
 	LOG_INF("ZMK Level 3-Lite v3: Peripheral passive + LiPo failsafe (%ds)",
@@ -440,4 +509,5 @@ static int zmk_llpm_sys_init(void)
 #endif
 }
 
-SYS_INIT(zmk_llpm_sys_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);
+/* Run right after zmk_ble_init (CONFIG_ZMK_BLE_INIT_PRIORITY=50) before settings/connections start */
+SYS_INIT(zmk_llpm_sys_init, APPLICATION, 51);
