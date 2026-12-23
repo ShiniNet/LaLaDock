@@ -13,6 +13,7 @@
 #include <string.h>
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
+#include <zephyr/drivers/watchdog.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/shell/shell.h>
 #include <zephyr/sys/reboot.h>
@@ -161,6 +162,8 @@ K_MSGQ_DEFINE(usb_hid_q, sizeof(struct usb_hid_msg), 64, 4);
 K_SEM_DEFINE(usb_hid_tx_sem, 1, 1);
 
 static const struct device *usb_hid_dev;
+static bool usb_suspended;
+static bool remote_wakeup_enabled = true;
 static uint8_t smooth_scroll_mult = 0x00; /* Set by Windows via USB SET_REPORT (0xFF = 16x) */
 static uint16_t ble_feature_res_handle;   /* BLE HID Feature Report handle on ZMK keyboard */
 static int cursor_scale_pct = 100;        /* Optional cursor scale % (e.g. 100, 80, 70) */
@@ -197,6 +200,34 @@ static void smooth_scroll_sync_work_handler(struct k_work *work)
 	sync_smooth_scroll_to_kb();
 }
 static K_WORK_DELAYABLE_DEFINE(smooth_scroll_sync_work, smooth_scroll_sync_work_handler);
+
+static void usb_status_cb(enum usb_dc_status_code status, const uint8_t *param)
+{
+	ARG_UNUSED(param);
+	switch (status) {
+	case USB_DC_SUSPEND:
+		usb_suspended = true;
+		k_msgq_purge(&usb_hid_q);
+		LOG_INF("USB suspended -> purged HID queue (remote_wakeup=%d)",
+			remote_wakeup_enabled ? 1 : 0);
+		break;
+	case USB_DC_RESUME:
+	case USB_DC_CONFIGURED:
+		usb_suspended = false;
+		k_sem_give(&usb_hid_tx_sem);
+		LOG_INF("USB active (status=%d)", status);
+		if (active_conn && ble_feature_res_handle && smooth_scroll_mult != 0) {
+			k_work_reschedule(&smooth_scroll_sync_work, K_MSEC(200));
+		}
+		break;
+	case USB_DC_DISCONNECTED:
+		usb_suspended = true;
+		k_msgq_purge(&usb_hid_q);
+		break;
+	default:
+		break;
+	}
+}
 
 static void usb_int_in_ready_cb(const struct device *dev)
 {
@@ -251,11 +282,15 @@ static void usb_hid_tx_thread(void *p1, void *p2, void *p3)
 	struct usb_hid_msg msg;
 	while (1) {
 		k_msgq_get(&usb_hid_q, &msg, K_FOREVER);
-		if (!usb_hid_dev) {
+		if (!usb_hid_dev || usb_suspended) {
 			continue;
 		}
 		/* Wait up to 20ms for previous USB IN transfer to finish */
 		k_sem_take(&usb_hid_tx_sem, K_MSEC(20));
+		if (usb_suspended) {
+			k_sem_give(&usb_hid_tx_sem);
+			continue;
+		}
 		int err = hid_int_ep_write(usb_hid_dev, msg.data, msg.len, NULL);
 		if (err) {
 			/* Re-give semaphore if write was rejected so thread never stalls */
@@ -265,8 +300,28 @@ static void usb_hid_tx_thread(void *p1, void *p2, void *p3)
 }
 K_THREAD_DEFINE(usb_hid_tx_tid, 1024, usb_hid_tx_thread, NULL, NULL, NULL, 5, 0, 0);
 
+static bool is_nonzero_payload(const uint8_t *payload, uint8_t len)
+{
+	for (uint8_t i = 0; i < len; i++) {
+		if (payload[i] != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void enqueue_usb_hid(uint8_t report_id, const uint8_t *payload, uint8_t payload_len)
 {
+	if (usb_suspended) {
+		if (remote_wakeup_enabled && report_id == REPORT_ID_KEYBOARD &&
+		    is_nonzero_payload(payload, payload_len)) {
+			int werr = usb_wakeup_request();
+			if (!werr) {
+				LOG_INF("USB Remote Wakeup requested on key press");
+			}
+		}
+		return;
+	}
 	struct usb_hid_msg msg;
 	if (payload_len + 1 > sizeof(msg.data)) {
 		return;
@@ -295,6 +350,7 @@ static int scan_count;
 static bool manual_scan_mode;
 
 static struct bt_gatt_discover_params disc_params;
+static struct bt_gatt_discover_params ccc_disc_params[MAX_HID_REPORTS];
 static struct bt_gatt_subscribe_params sub_params[MAX_HID_REPORTS];
 static uint16_t found_report_val_handles[MAX_HID_REPORTS];
 static int found_report_count;
@@ -343,6 +399,32 @@ static int read_conn_rssi(struct bt_conn *conn, int8_t *rssi_out)
 	return 0;
 }
 
+/* Convert ZMK NKRO bitmap report (byte 0 = modifiers, bytes 1..N = key bitmap) into 6KRO 8B USB HID */
+static void forward_nkro_as_6kro(const uint8_t *b, uint16_t length)
+{
+	uint8_t kbd8[8] = { 0 };
+	kbd8[0] = b[0]; /* Modifiers */
+	int slot = 0;
+	for (uint16_t byte_idx = 1; byte_idx < length && slot < 6; byte_idx++) {
+		uint8_t bits = b[byte_idx];
+		if (!bits) {
+			continue;
+		}
+		for (int bit = 0; bit < 8 && slot < 6; bit++) {
+			if (bits & (1u << bit)) {
+				uint16_t usage = (byte_idx - 1) * 8 + bit;
+				if (usage <= 0xFF) {
+					kbd8[2 + slot++] = (uint8_t)usage;
+				}
+			}
+		}
+	}
+	enqueue_usb_hid(REPORT_ID_KEYBOARD, kbd8, 8);
+	kbd_reports_rx++;
+	LOG_INF("[HID NKRO->6KRO] mod=0x%02x keys=%02x %02x %02x %02x",
+		kbd8[0], kbd8[2], kbd8[3], kbd8[4], kbd8[5]);
+}
+
 /* Forward incoming BLE HID Report notifications losslessly via FIFO queue */
 static uint8_t on_hid_notify(struct bt_conn *conn, struct bt_gatt_subscribe_params *params,
 			     const void *data, uint16_t length)
@@ -383,6 +465,9 @@ static uint8_t on_hid_notify(struct bt_conn *conn, struct bt_gatt_subscribe_para
 		/* ZMK Consumer Control Report (6 x 16-bit usages) */
 		enqueue_usb_hid(REPORT_ID_CONSUMER, b, 12);
 		LOG_INF("[HID CONS] u0=0x%04x", sys_get_le16(&b[0]));
+	} else if (length >= 14 && length <= 32) {
+		/* ZMK NKRO Bitmap Keyboard Report (1B mod + bitmap bytes) */
+		forward_nkro_as_6kro(b, length);
 	} else if (length >= 3 && length <= 5) {
 		/* Fallback: generic 8-bit BLE mouse -> expand to 9-byte 16-bit Mouse report */
 		uint8_t m9[9] = { 0 };
@@ -405,14 +490,20 @@ static void subscribe_all_reports(struct bt_conn *conn)
 {
 	for (int i = 0; i < found_report_count; i++) {
 		memset(&sub_params[i], 0, sizeof(sub_params[i]));
+		memset(&ccc_disc_params[i], 0, sizeof(ccc_disc_params[i]));
 		sub_params[i].notify = on_hid_notify;
 		sub_params[i].value = BT_GATT_CCC_NOTIFY;
 		sub_params[i].value_handle = found_report_val_handles[i];
-		sub_params[i].ccc_handle = found_report_val_handles[i] + 1;
+		/* Auto-discover CCC descriptor (0x2902) instead of assuming val_handle+1 */
+		sub_params[i].ccc_handle = 0;
+		sub_params[i].disc_params = &ccc_disc_params[i];
+		sub_params[i].end_handle = (i + 1 < found_report_count)
+			? (found_report_val_handles[i + 1] - 1)
+			: BT_ATT_LAST_ATTRIBUTE_HANDLE;
 		atomic_set_bit(sub_params[i].flags, BT_GATT_SUBSCRIBE_FLAG_VOLATILE);
 		int err = bt_gatt_subscribe(conn, &sub_params[i]);
-		LOG_INF("Subscribe HID Report #%d val=0x%04x ccc=0x%04x (err=%d)",
-			i, sub_params[i].value_handle, sub_params[i].ccc_handle, err);
+		LOG_INF("Subscribe HID Report #%d val=0x%04x (auto-CCC, err=%d)",
+			i, sub_params[i].value_handle, err);
 	}
 }
 
@@ -601,11 +692,15 @@ static void connected(struct bt_conn *conn, uint8_t err)
 
 static void disconnected(struct bt_conn *conn, uint8_t reason)
 {
+	ARG_UNUSED(conn);
 	LOG_WRN("Disconnected (reason 0x%02x)", reason);
-	/* Release all keys cleanly on disconnect so nothing ever sticks! */
+	k_work_cancel_delayable(&smooth_scroll_sync_work);
+	/* Release ALL keys/buttons/media cleanly on disconnect so nothing ever sticks! */
 	uint8_t zero_kbd[8] = { 0 };
+	uint8_t zero_cons[12] = { 0 };
 	uint8_t zero_mouse[9] = { 0 };
 	enqueue_usb_hid(REPORT_ID_KEYBOARD, zero_kbd, 8);
+	enqueue_usb_hid(REPORT_ID_CONSUMER, zero_cons, 12);
 	enqueue_usb_hid(REPORT_ID_MOUSE, zero_mouse, 9);
 
 	if (active_conn) {
@@ -693,12 +788,28 @@ static int cmd_scale(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+static int cmd_wakeup(const struct shell *sh, size_t argc, char **argv)
+{
+	if (argc >= 2) {
+		if (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "1") == 0) {
+			remote_wakeup_enabled = true;
+		} else if (strcmp(argv[1], "off") == 0 || strcmp(argv[1], "0") == 0) {
+			remote_wakeup_enabled = false;
+		}
+	}
+	shell_print(sh, "USB Remote Wakeup = %s (suspended=%d)",
+		    remote_wakeup_enabled ? "ON" : "OFF", usb_suspended ? 1 : 0);
+	return 0;
+}
+
 static int cmd_stats(const struct shell *sh, size_t argc, char **argv)
 {
+	ARG_UNUSED(argc); ARG_UNUSED(argv);
 	int8_t rssi = 127;
 	read_conn_rssi(active_conn, &rssi);
-	shell_print(sh, "STATS rx_cen=%u lost_cen=0 rx_per=%u lost_per=0 connected=%d llpm=%d rssi=%d",
-		    kbd_reports_rx, mouse_reports_rx, active_conn ? 1 : 0, llpm_active ? 1 : 0, rssi);
+	shell_print(sh, "STATS rx_cen=%u lost_cen=0 rx_per=%u lost_per=0 connected=%d llpm=%d rssi=%d susp=%d",
+		    kbd_reports_rx, mouse_reports_rx, active_conn ? 1 : 0, llpm_active ? 1 : 0,
+		    rssi, usb_suspended ? 1 : 0);
 	return 0;
 }
 
@@ -722,6 +833,7 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_rx,
 	SHELL_CMD(pair, NULL, "Pair with scanned keyboard: rx pair <idx>", cmd_pair),
 	SHELL_CMD(forget, NULL, "Clear all BLE bonds", cmd_forget),
 	SHELL_CMD(scale, NULL, "Set/show cursor scale %: rx scale <10..300>", cmd_scale),
+	SHELL_CMD(wakeup, NULL, "Set/show USB remote wakeup: rx wakeup <on|off>", cmd_wakeup),
 	SHELL_CMD(stats, NULL, "Show connection/LLPM/RSSI/HID stats", cmd_stats),
 	SHELL_SUBCMD_SET_END
 );
@@ -735,7 +847,11 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_poc,
 );
 SHELL_CMD_REGISTER(poc, &sub_poc, "HIL & DFU compatibility commands", NULL);
 
-int main(void)
+/*
+ * Initialize USB HID + Composite USB stack at POST_KERNEL priority 90
+ * so CDC ACM console/shell never blocks before main(), while registering usb_status_cb.
+ */
+static int rx_usb_early_init(void)
 {
 	usb_hid_dev = device_get_binding("HID_0");
 	if (usb_hid_dev) {
@@ -743,9 +859,34 @@ int main(void)
 					sizeof(zmk_compat_hid_desc), &usb_hid_ops);
 		usb_hid_init(usb_hid_dev);
 	}
+	int uerr = usb_enable(usb_status_cb);
+	if (uerr && uerr != -EALREADY) {
+		return uerr;
+	}
+	return 0;
+}
+SYS_INIT(rx_usb_early_init, POST_KERNEL, CONFIG_APPLICATION_INIT_PRIORITY);
 
-	k_sleep(K_MSEC(1200));
-	LOG_INF("=== ZMK Visualizer Level 1 Complete USB HID Receiver ===");
+int main(void)
+{
+	/* Hardware Watchdog Timer (8s timeout) for 24/7 unattended reliability */
+	const struct device *wdt = DEVICE_DT_GET_OR_NULL(DT_NODELABEL(wdt0));
+	int wdt_channel = -1;
+	if (wdt && device_is_ready(wdt)) {
+		struct wdt_timeout_cfg wdt_cfg = {
+			.window.min = 0,
+			.window.max = 8000,
+			.callback = NULL,
+			.flags = WDT_FLAG_RESET_SOC,
+		};
+		wdt_channel = wdt_install_timeout(wdt, &wdt_cfg);
+		if (wdt_channel >= 0) {
+			wdt_setup(wdt, WDT_OPT_PAUSE_HALTED_BY_DBG);
+		}
+	}
+
+	k_sleep(K_MSEC(400));
+	LOG_INF("=== LaLaDock Receiver (Step 1: USB Suspend/Wakeup, NKRO, Auto-CCC, WDT) ===");
 
 	int err = bt_enable(NULL);
 	if (err) {
@@ -757,6 +898,9 @@ int main(void)
 	start_scan(false);
 
 	while (1) {
+		if (wdt && wdt_channel >= 0) {
+			wdt_feed(wdt, wdt_channel);
+		}
 		k_sleep(K_SECONDS(1));
 	}
 	return 0;
