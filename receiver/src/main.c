@@ -820,6 +820,55 @@ static void on_phy_updated(struct bt_conn *conn, struct bt_conn_le_phy_info *par
 	LOG_INF("PHY updated: TX=%u RX=%u (2=LE 2M)", param->tx_phy, param->rx_phy);
 }
 
+static uint32_t pending_llpm_us;
+
+static void vs_conn_update_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+	if (!active_conn || qos_degraded || current_phy != BT_GAP_LE_PHY_2M ||
+	    pending_llpm_us < 1000 || pending_llpm_us > 7000) {
+		return;
+	}
+	uint16_t handle;
+	int err = bt_hci_get_conn_handle(active_conn, &handle);
+	if (err) {
+		return;
+	}
+	struct net_buf *buf = bt_hci_cmd_create(SDC_HCI_OPCODE_CMD_VS_CONN_UPDATE,
+						sizeof(sdc_hci_cmd_vs_conn_update_t));
+	if (!buf) {
+		return;
+	}
+	sdc_hci_cmd_vs_conn_update_t *cmd = net_buf_add(buf, sizeof(*cmd));
+	cmd->conn_handle = sys_cpu_to_le16(handle);
+	cmd->conn_interval_us = sys_cpu_to_le32(pending_llpm_us);
+	cmd->conn_latency = 0;
+	cmd->supervision_timeout = sys_cpu_to_le16(400);
+	err = bt_hci_cmd_send_sync(SDC_HCI_OPCODE_CMD_VS_CONN_UPDATE, buf, NULL);
+	if (!err) {
+		LOG_INF("SDC VS_CONN_UPDATE sent (%uus lat=0)", (unsigned)pending_llpm_us);
+	} else {
+		LOG_WRN("SDC VS_CONN_UPDATE failed (err=%d)", err);
+	}
+}
+static K_WORK_DEFINE(vs_conn_update_work, vs_conn_update_work_handler);
+
+static bool on_param_req(struct bt_conn *conn, struct bt_le_conn_param *param)
+{
+	ARG_UNUSED(conn);
+	/*
+	 * Intercept LaLaDock LLPM sentinel codes (0x0D01=1ms .. 0x0D07=7ms):
+	 * Standard HCI LE_Connection_Update treats 0x0D02 as 3330*1.25ms = 4162.5ms
+	 * (> 4s supervision timeout!). Translate to SDC_HCI_OPCODE_CMD_VS_CONN_UPDATE instead.
+	 */
+	if (param->interval_min >= 0x0D01 && param->interval_min <= 0x0D07) {
+		pending_llpm_us = (uint32_t)(param->interval_min - 0x0D00) * 1000U;
+		k_work_submit(&vs_conn_update_work);
+		return false;
+	}
+	return true;
+}
+
 static void on_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t latency, uint16_t timeout)
 {
 	llpm_active = (interval >= 0x0D01);
@@ -831,6 +880,7 @@ BT_CONN_CB_DEFINE(conn_cbs) = {
 	.disconnected = disconnected,
 	.security_changed = security_changed,
 	.le_phy_updated = on_phy_updated,
+	.le_param_req = on_param_req,
 	.le_param_updated = on_param_updated,
 };
 

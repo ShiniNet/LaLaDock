@@ -15,6 +15,7 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/init.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
@@ -51,8 +52,18 @@ LOG_MODULE_REGISTER(zmk_llpm, CONFIG_ZMK_LOG_LEVEL);
 	BT_UUID_128_ENCODE(0x8f4e0002, 0x7c2a, 0x4b1e, 0x9d3a, 0x1a2b3c4d5e01)
 
 #if IS_ENABLED(CONFIG_BT_CTLR_SDC_LLPM)
+static bool sdc_llpm_enabled;
+static void sdc_llpm_init_work_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(sdc_llpm_init_work, sdc_llpm_init_work_handler);
+
 static int enable_sdc_llpm(void)
 {
+	if (sdc_llpm_enabled) {
+		return 0;
+	}
+	if (!bt_is_ready()) {
+		return -EAGAIN;
+	}
 	struct net_buf *buf = bt_hci_cmd_create(SDC_HCI_OPCODE_CMD_VS_LLPM_MODE_SET,
 						sizeof(sdc_hci_cmd_vs_llpm_mode_set_t));
 	if (!buf) {
@@ -62,9 +73,20 @@ static int enable_sdc_llpm(void)
 	cmd->enable = 1;
 	int err = bt_hci_cmd_send_sync(SDC_HCI_OPCODE_CMD_VS_LLPM_MODE_SET, buf, NULL);
 	if (!err) {
-		LOG_INF("ZMK Level 3: SDC LLPM mode enabled");
+		sdc_llpm_enabled = true;
+		LOG_INF("ZMK Level 3: SDC LLPM mode enabled (1-2ms ready)");
+	} else {
+		LOG_WRN("ZMK Level 3: SDC LLPM mode enable failed (err=%d)", err);
 	}
 	return err;
+}
+
+static void sdc_llpm_init_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+	if (enable_sdc_llpm() == -EAGAIN) {
+		k_work_reschedule(&sdc_llpm_init_work, K_MSEC(200));
+	}
 }
 #endif
 
@@ -121,13 +143,48 @@ static void request_active_mode(int slot)
 		return;
 	}
 	uint16_t code = target_active_interval_for_slot(slot);
+	int err;
+
+#if IS_ENABLED(CONFIG_BT_CTLR_SDC_LLPM)
+	struct bt_conn_info info;
+	if (code >= 0x0D01 && bt_conn_get_info(conn, &info) == 0 &&
+	    info.role == BT_CONN_ROLE_CENTRAL) {
+		uint16_t handle;
+		err = bt_hci_get_conn_handle(conn, &handle);
+		if (!err) {
+			struct net_buf *buf = bt_hci_cmd_create(
+				SDC_HCI_OPCODE_CMD_VS_CONN_UPDATE,
+				sizeof(sdc_hci_cmd_vs_conn_update_t));
+			if (buf) {
+				sdc_hci_cmd_vs_conn_update_t *cmd =
+					net_buf_add(buf, sizeof(*cmd));
+				cmd->conn_handle = sys_cpu_to_le16(handle);
+				cmd->conn_interval_us = sys_cpu_to_le32((uint32_t)(code - 0x0D00) * 1000U);
+				cmd->conn_latency = 0;
+				cmd->supervision_timeout = sys_cpu_to_le16(400);
+				err = bt_hci_cmd_send_sync(SDC_HCI_OPCODE_CMD_VS_CONN_UPDATE, buf, NULL);
+			} else {
+				err = -ENOBUFS;
+			}
+		}
+		if (!err) {
+			conn_is_idle[slot] = false;
+			LOG_INF("LLPM slot %d -> ACTIVE via VS_CONN_UPDATE (%uus lat=0)",
+				slot, (unsigned)((code - 0x0D00) * 1000U));
+		} else {
+			LOG_WRN("LLPM slot %d VS_CONN_UPDATE failed (err=%d)", slot, err);
+		}
+		return;
+	}
+#endif
+
 	struct bt_le_conn_param param = {
 		.interval_min = code,
 		.interval_max = code,
 		.latency = 0,
 		.timeout = 400,
 	};
-	int err = bt_conn_le_param_update(conn, &param);
+	err = bt_conn_le_param_update(conn, &param);
 	if (!err) {
 		conn_is_idle[slot] = false;
 		LOG_INF("LLPM slot %d -> ACTIVE (code=0x%04x lat=0 laladock=%d)",
@@ -227,6 +284,9 @@ static void on_security_changed(struct bt_conn *conn, bt_security_t level, enum 
 	if (err || level < BT_SECURITY_L2) {
 		return;
 	}
+#if IS_ENABLED(CONFIG_BT_CTLR_SDC_LLPM)
+	(void)enable_sdc_llpm();
+#endif
 	int slot = find_slot(conn);
 	if (slot >= 0) {
 		conn_ready[slot] = true;
@@ -366,7 +426,10 @@ static int zmk_llpm_sys_init(void)
 			K_SECONDS(CONFIG_LALADOCK_PERIPHERAL_DISCONNECT_SLEEP_SEC));
 #endif
 #if IS_ENABLED(CONFIG_BT_CTLR_SDC_LLPM)
-	return enable_sdc_llpm();
+	k_work_schedule(&sdc_llpm_init_work, K_MSEC(200));
+	LOG_INF("ZMK Level 3 v4: SDC LLPM init scheduled (%s)",
+		IS_SPLIT_PERIPHERAL ? "Peripheral passive + LiPo failsafe" : "Central host-gated LLPM");
+	return 0;
 #elif IS_SPLIT_PERIPHERAL
 	LOG_INF("ZMK Level 3-Lite v3: Peripheral passive + LiPo failsafe (%ds)",
 		CONFIG_LALADOCK_PERIPHERAL_DISCONNECT_SLEEP_SEC);
