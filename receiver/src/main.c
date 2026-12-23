@@ -338,6 +338,8 @@ static void enqueue_usb_hid(uint8_t report_id, const uint8_t *payload, uint8_t p
 static bool llpm_active;
 static uint32_t kbd_reports_rx;
 static uint32_t mouse_reports_rx;
+static bool bond_mismatch_active;
+static bt_addr_le_t bond_mismatch_addr;
 
 struct scan_entry {
 	bt_addr_le_t addr;
@@ -617,6 +619,10 @@ static void device_found(const bt_addr_le_t *addr, int8_t rssi, uint8_t type,
 		return;
 	}
 	if (!manual_scan_mode && is_bonded_addr(addr)) {
+		if (bond_mismatch_active && bt_addr_le_cmp(addr, &bond_mismatch_addr) == 0) {
+			/* Stop infinite reconnect loop when keyboard cleared its bond */
+			return;
+		}
 		char addr_str[BT_ADDR_LE_STR_LEN];
 		bt_addr_le_to_str(addr, addr_str, sizeof(addr_str));
 		LOG_INF("Auto-reconnecting to bonded keyboard %s (RSSI=%d dBm)...", addr_str, rssi);
@@ -715,9 +721,38 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
 static void security_changed(struct bt_conn *conn, bt_security_t level, enum bt_security_err err)
 {
 	LOG_INF("Security changed: level=%d err=%d", level, err);
-	if (!err && level >= BT_SECURITY_L2 && !hid_discovery_started) {
-		hid_discovery_started = true;
-		start_hid_discovery(conn);
+	if (err) {
+		/*
+		 * Only latch BOND_MISMATCH on genuine key/auth rejection errors.
+		 * Transient link-establishment losses (e.g. HCI 0x3e -> BT_SECURITY_ERR_UNSPECIFIED=9)
+		 * must NOT halt auto-reconnect!
+		 */
+		bool is_key_mismatch = (err == BT_SECURITY_ERR_PIN_OR_KEY_MISSING ||
+					err == BT_SECURITY_ERR_AUTH_FAIL ||
+					err == BT_SECURITY_ERR_PAIR_NOT_SUPPORTED ||
+					err == BT_SECURITY_ERR_PAIR_NOT_ALLOWED ||
+					err == BT_SECURITY_ERR_KEY_REJECTED);
+		if (is_key_mismatch) {
+			const bt_addr_le_t *dst = bt_conn_get_dst(conn);
+			if (dst) {
+				bt_addr_le_copy(&bond_mismatch_addr, dst);
+				bond_mismatch_active = true;
+			}
+			LOG_ERR("[BOND_MISMATCH] Security failed (err=%d)! Keyboard bond cleared? Run 'rx forget' to re-pair.",
+				err);
+			bt_conn_disconnect(conn, BT_HCI_ERR_AUTH_FAIL);
+		} else {
+			LOG_WRN("Security interrupted (err=%d, transient link loss) -> will auto-retry",
+				err);
+		}
+		return;
+	}
+	if (level >= BT_SECURITY_L2) {
+		bond_mismatch_active = false;
+		if (!hid_discovery_started) {
+			hid_discovery_started = true;
+			start_hid_discovery(conn);
+		}
 	}
 }
 
@@ -743,6 +778,8 @@ BT_CONN_CB_DEFINE(conn_cbs) = {
 /* Shell Commands */
 static int cmd_scan(const struct shell *sh, size_t argc, char **argv)
 {
+	ARG_UNUSED(argc); ARG_UNUSED(argv);
+	bond_mismatch_active = false;
 	if (active_conn) {
 		bt_conn_disconnect(active_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
 	}
@@ -758,6 +795,7 @@ static int cmd_pair(const struct shell *sh, size_t argc, char **argv)
 		shell_print(sh, "Invalid index %d (found %d devices)", idx, scan_count);
 		return -EINVAL;
 	}
+	bond_mismatch_active = false;
 	shell_print(sh, "Pairing with #%d (%s)...", idx, scan_list[idx].name);
 	connect_to_addr(&scan_list[idx].addr);
 	return 0;
@@ -765,6 +803,8 @@ static int cmd_pair(const struct shell *sh, size_t argc, char **argv)
 
 static int cmd_forget(const struct shell *sh, size_t argc, char **argv)
 {
+	ARG_UNUSED(argc); ARG_UNUSED(argv);
+	bond_mismatch_active = false;
 	if (active_conn) {
 		bt_conn_disconnect(active_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
 	}
@@ -807,9 +847,9 @@ static int cmd_stats(const struct shell *sh, size_t argc, char **argv)
 	ARG_UNUSED(argc); ARG_UNUSED(argv);
 	int8_t rssi = 127;
 	read_conn_rssi(active_conn, &rssi);
-	shell_print(sh, "STATS rx_cen=%u lost_cen=0 rx_per=%u lost_per=0 connected=%d llpm=%d rssi=%d susp=%d",
+	shell_print(sh, "STATS rx_cen=%u lost_cen=0 rx_per=%u lost_per=0 connected=%d llpm=%d rssi=%d mismatch=%d susp=%d",
 		    kbd_reports_rx, mouse_reports_rx, active_conn ? 1 : 0, llpm_active ? 1 : 0,
-		    rssi, usb_suspended ? 1 : 0);
+		    rssi, bond_mismatch_active ? 1 : 0, usb_suspended ? 1 : 0);
 	return 0;
 }
 

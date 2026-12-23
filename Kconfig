@@ -27,6 +27,14 @@ config LALADOCK_LLPM_IDLE_LATENCY
 	int "Idle peripheral latency (40 => ~600ms effective wakeup check)"
 	default 40
 
+config LALADOCK_PERIPHERAL_DISCONNECT_SLEEP_SEC
+	int "Peripheral auto power-off after prolonged disconnect (seconds, 0=disabled)"
+	default 3600
+	help
+	  Safety failsafe when CONFIG_ZMK_SLEEP=n on Split Peripheral.
+	  If disconnected from Central continuously for this duration (default 1 hour),
+	  the Peripheral enters System OFF to prevent LiPo battery over-discharge.
+
 endif # LALADOCK_LLPM
 
 config LALADOCK_TELEMETRY

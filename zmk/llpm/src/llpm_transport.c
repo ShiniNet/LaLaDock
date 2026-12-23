@@ -22,9 +22,18 @@
 #if IS_ENABLED(CONFIG_BT_CTLR_SDC_LLPM)
 #include <sdc_hci_vs.h>
 #endif
+#if IS_ENABLED(CONFIG_POWEROFF)
+#include <zephyr/sys/poweroff.h>
+#endif
+#if IS_ENABLED(CONFIG_SOC_SERIES_NRF52X)
+#include <hal/nrf_power.h>
+#endif
 
 #include <zmk/event_manager.h>
 #include <zmk/events/activity_state_changed.h>
+#if IS_ENABLED(CONFIG_ZMK_PM_SOFT_OFF)
+#include <zmk/pm.h>
+#endif
 
 LOG_MODULE_REGISTER(zmk_llpm, CONFIG_ZMK_LOG_LEVEL);
 
@@ -245,14 +254,64 @@ static int zmk_llpm_activity_listener(const zmk_event_t *eh)
 ZMK_LISTENER(zmk_llpm, zmk_llpm_activity_listener);
 ZMK_SUBSCRIPTION(zmk_llpm, zmk_activity_state_changed);
 
+#else /* IS_SPLIT_PERIPHERAL */
+
+#if CONFIG_LALADOCK_PERIPHERAL_DISCONNECT_SLEEP_SEC > 0
+static void periph_disconnect_sleep_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+	LOG_WRN("Peripheral disconnected for %d s -> entering System OFF (LiPo failsafe)",
+		CONFIG_LALADOCK_PERIPHERAL_DISCONNECT_SLEEP_SEC);
+	k_sleep(K_MSEC(50));
+#if IS_ENABLED(CONFIG_ZMK_PM_SOFT_OFF)
+	zmk_pm_soft_off();
+#elif IS_ENABLED(CONFIG_POWEROFF)
+	sys_poweroff();
+#elif IS_ENABLED(CONFIG_SOC_SERIES_NRF52X)
+	nrf_power_system_off(NRF_POWER);
+#else
+	LOG_WRN("System OFF unavailable on this target; disable BT advertising");
+	bt_le_adv_stop();
+#endif
+}
+
+static K_WORK_DELAYABLE_DEFINE(periph_disconnect_sleep_work, periph_disconnect_sleep_handler);
+
+static void periph_on_connected(struct bt_conn *conn, uint8_t err)
+{
+	ARG_UNUSED(conn);
+	if (!err) {
+		k_work_cancel_delayable(&periph_disconnect_sleep_work);
+	}
+}
+
+static void periph_on_disconnected(struct bt_conn *conn, uint8_t reason)
+{
+	ARG_UNUSED(conn);
+	ARG_UNUSED(reason);
+	k_work_reschedule(&periph_disconnect_sleep_work,
+			  K_SECONDS(CONFIG_LALADOCK_PERIPHERAL_DISCONNECT_SLEEP_SEC));
+}
+
+BT_CONN_CB_DEFINE(zmk_llpm_periph_cbs) = {
+	.connected = periph_on_connected,
+	.disconnected = periph_on_disconnected,
+};
+#endif /* CONFIG_LALADOCK_PERIPHERAL_DISCONNECT_SLEEP_SEC > 0 */
+
 #endif /* !IS_SPLIT_PERIPHERAL */
 
 static int zmk_llpm_sys_init(void)
 {
+#if IS_SPLIT_PERIPHERAL && (CONFIG_LALADOCK_PERIPHERAL_DISCONNECT_SLEEP_SEC > 0)
+	k_work_schedule(&periph_disconnect_sleep_work,
+			K_SECONDS(CONFIG_LALADOCK_PERIPHERAL_DISCONNECT_SLEEP_SEC));
+#endif
 #if IS_ENABLED(CONFIG_BT_CTLR_SDC_LLPM)
 	return enable_sdc_llpm();
 #elif IS_SPLIT_PERIPHERAL
-	LOG_INF("ZMK Level 3-Lite v3: Peripheral passive mode (Central controls Split params)");
+	LOG_INF("ZMK Level 3-Lite v3: Peripheral passive + LiPo failsafe (%ds)",
+		CONFIG_LALADOCK_PERIPHERAL_DISCONNECT_SLEEP_SEC);
 	return 0;
 #else
 	LOG_INF("ZMK Level 3-Lite v3: Central Dynamic Slave Latency + Auto-Restore ready");
