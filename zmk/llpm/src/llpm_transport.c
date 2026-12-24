@@ -279,7 +279,12 @@ static ssize_t llpm_ctrl_write(struct bt_conn *conn, const struct bt_gatt_attr *
 		LOG_INF("LaLaDock LLPM handshake slot %d: %s",
 			slot, enable ? "ENABLED (LLPM authorized)" : "FALLBACK (7.5ms safe mode)");
 		if (conn_ready[slot]) {
-			apply_slot_mode(slot);
+			if (enable) {
+				apply_slot_mode(slot);
+			} else {
+				/* Let Receiver Central complete direct 7.5ms LL update first; defer 200ms as safety net */
+				k_work_reschedule(&post_bond_work, K_MSEC(200));
+			}
 		}
 	}
 	return len;

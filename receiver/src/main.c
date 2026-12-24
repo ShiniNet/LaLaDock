@@ -46,10 +46,13 @@ LOG_MODULE_REGISTER(rx_hid, LOG_LEVEL_INF);
 static const struct bt_uuid_128 laladock_llpm_ctrl_uuid =
 	BT_UUID_INIT_128(LALADOCK_LLPM_CTRL_UUID_VAL);
 
-/* RSSI QoS thresholds (dBm) & hysteresis counts (seconds) */
-#define QOS_RSSI_DEGRADE_DBM   (-82)
-#define QOS_RSSI_RECOVER_DBM   (-70)
-#define QOS_HYSTERESIS_SEC     5
+/* RSSI QoS thresholds (dBm) & leaky-bucket hysteresis (500ms tick) */
+#define QOS_TICK_MS             500
+#define QOS_RSSI_DEGRADE_DBM    (-78)
+#define QOS_RSSI_SEVERE_DBM     (-82)
+#define QOS_RSSI_RECOVER_DBM    (-70)
+#define QOS_DEGRADE_SCORE_TRIG  6   /* ~1.0s at <=-82dBm, ~1.5s at -78..-81dBm */
+#define QOS_RECOVER_SCORE_TRIG  6   /* ~3.0s at >=-70dBm */
 
 /*
  * ZMK-Compatible Composite USB HID Report Descriptor:
@@ -189,13 +192,20 @@ static struct bt_gatt_write_params feature_write_params;
 static bool llpm_active;
 static bool llpm_handshake_sent;
 static bool qos_degraded;
-static uint8_t qos_poor_rssi_streak;
-static uint8_t qos_good_rssi_streak;
+static bool qos_pending_llpm_restore;
+static bool qos_param_update_inflight;
+static uint8_t qos_poor_score;
+static uint8_t qos_good_score;
 static uint8_t current_phy = BT_GAP_LE_PHY_1M;
 static uint32_t kbd_reports_rx;
 static uint32_t mouse_reports_rx;
 static bool bond_mismatch_active;
 static bt_addr_le_t bond_mismatch_addr;
+
+static void qos_phy_1m_work_handler(struct k_work *work);
+static void qos_llpm_restore_work_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(qos_phy_1m_work, qos_phy_1m_work_handler);
+static K_WORK_DELAYABLE_DEFINE(qos_llpm_restore_work, qos_llpm_restore_work_handler);
 
 static void feature_write_cb(struct bt_conn *conn, uint8_t err, struct bt_gatt_write_params *params)
 {
@@ -735,8 +745,10 @@ static void connected(struct bt_conn *conn, uint8_t err)
 	LOG_INF("Connected! Elevating security (SMP Bonding) + LE 2M PHY...");
 	hid_discovery_started = false;
 	qos_degraded = false;
-	qos_poor_rssi_streak = 0;
-	qos_good_rssi_streak = 0;
+	qos_pending_llpm_restore = false;
+	qos_param_update_inflight = false;
+	qos_poor_score = 0;
+	qos_good_score = 0;
 	current_phy = BT_GAP_LE_PHY_1M;
 	bt_conn_set_security(conn, BT_SECURITY_L2);
 	const struct bt_conn_le_phy_param phy_2m = {
@@ -752,6 +764,8 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
 	ARG_UNUSED(conn);
 	LOG_WRN("Disconnected (reason 0x%02x)", reason);
 	k_work_cancel_delayable(&post_discovery_sync_work);
+	k_work_cancel_delayable(&qos_phy_1m_work);
+	k_work_cancel_delayable(&qos_llpm_restore_work);
 	/* Release ALL keys/buttons/media cleanly on disconnect so nothing ever sticks! */
 	uint8_t zero_kbd[8] = { 0 };
 	uint8_t zero_cons[12] = { 0 };
@@ -770,8 +784,10 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
 	ble_feature_res_handle = 0;
 	hid_discovery_started = false;
 	qos_degraded = false;
-	qos_poor_rssi_streak = 0;
-	qos_good_rssi_streak = 0;
+	qos_pending_llpm_restore = false;
+	qos_param_update_inflight = false;
+	qos_poor_score = 0;
+	qos_good_score = 0;
 	start_scan(false);
 }
 
@@ -813,11 +829,43 @@ static void security_changed(struct bt_conn *conn, bt_security_t level, enum bt_
 	}
 }
 
+static void qos_phy_1m_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+#if !IS_ENABLED(CONFIG_BT_CTLR_SDC_LLPM)
+	if (!active_conn || !qos_degraded || llpm_active || current_phy == BT_GAP_LE_PHY_1M) {
+		return;
+	}
+	const struct bt_conn_le_phy_param phy_1m = {
+		.options = BT_CONN_LE_PHY_OPT_NONE,
+		.pref_tx_phy = BT_GAP_LE_PHY_1M,
+		.pref_rx_phy = BT_GAP_LE_PHY_1M,
+	};
+	int err = bt_conn_le_phy_update(active_conn, &phy_1m);
+	LOG_INF("[QOS_FALLBACK] Requesting 1M PHY (err=%d)", err);
+#endif
+}
+
+static void qos_llpm_restore_work_handler(struct k_work *work)
+{
+	ARG_UNUSED(work);
+	if (!active_conn || qos_degraded || !qos_pending_llpm_restore ||
+	    current_phy != BT_GAP_LE_PHY_2M) {
+		return;
+	}
+	qos_pending_llpm_restore = false;
+	send_llpm_handshake(true);
+}
+
 static void on_phy_updated(struct bt_conn *conn, struct bt_conn_le_phy_info *param)
 {
 	ARG_UNUSED(conn);
 	current_phy = param->tx_phy;
 	LOG_INF("PHY updated: TX=%u RX=%u (2=LE 2M)", param->tx_phy, param->rx_phy);
+	if (!qos_degraded && qos_pending_llpm_restore &&
+	    param->tx_phy == BT_GAP_LE_PHY_2M && param->rx_phy == BT_GAP_LE_PHY_2M) {
+		k_work_reschedule(&qos_llpm_restore_work, K_MSEC(100));
+	}
 }
 
 static uint32_t pending_llpm_us;
@@ -866,13 +914,26 @@ static bool on_param_req(struct bt_conn *conn, struct bt_le_conn_param *param)
 		k_work_submit(&vs_conn_update_work);
 		return false;
 	}
+	if (qos_param_update_inflight) {
+		/* Avoid HCI 0x2013 status 0x3a (Controller Busy) when Central already initiated 7.5ms update */
+		return false;
+	}
 	return true;
 }
 
 static void on_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t latency, uint16_t timeout)
 {
+	ARG_UNUSED(conn);
+	ARG_UNUSED(timeout);
+	qos_param_update_inflight = false;
 	llpm_active = (interval >= 0x0D01);
 	LOG_INF("Conn Params: code=0x%04x lat=%u llpm=%d", interval, latency, llpm_active ? 1 : 0);
+#if !IS_ENABLED(CONFIG_BT_CTLR_SDC_LLPM)
+	/* Non-LLPM links can also downgrade to 1M PHY once interval >= 7.5ms */
+	if (qos_degraded && !llpm_active && current_phy != BT_GAP_LE_PHY_1M) {
+		k_work_reschedule(&qos_phy_1m_work, K_MSEC(100));
+	}
+#endif
 }
 
 BT_CONN_CB_DEFINE(conn_cbs) = {
@@ -884,7 +945,7 @@ BT_CONN_CB_DEFINE(conn_cbs) = {
 	.le_param_updated = on_param_updated,
 };
 
-/* Periodic RSSI QoS Watch: fallback to 1M PHY on sustained weak RF, recover to 2M when strong */
+/* Periodic RSSI QoS Watch (500ms tick): 2-stage fallback (7.5ms -> 1M PHY) & recovery (2M PHY -> LLPM) */
 static void qos_monitor_tick(void)
 {
 	if (!active_conn || !hid_discovery_started) {
@@ -895,42 +956,78 @@ static void qos_monitor_tick(void)
 		return;
 	}
 	if (!qos_degraded) {
-		if (rssi <= QOS_RSSI_DEGRADE_DBM) {
-			if (++qos_poor_rssi_streak >= QOS_HYSTERESIS_SEC) {
-				qos_degraded = true;
-				qos_poor_rssi_streak = 0;
-				qos_good_rssi_streak = 0;
-				LOG_WRN("[QOS_FALLBACK] Weak RF (RSSI=%d dBm) -> falling back to 1M PHY / 7.5ms",
-					rssi);
-				send_llpm_handshake(false);
-				const struct bt_conn_le_phy_param phy_1m = {
-					.options = BT_CONN_LE_PHY_OPT_NONE,
-					.pref_tx_phy = BT_GAP_LE_PHY_1M,
-					.pref_rx_phy = BT_GAP_LE_PHY_1M,
-				};
-				bt_conn_le_phy_update(active_conn, &phy_1m);
+		if (qos_pending_llpm_restore && current_phy != BT_GAP_LE_PHY_2M) {
+			const struct bt_conn_le_phy_param phy_2m = {
+				.options = BT_CONN_LE_PHY_OPT_NONE,
+				.pref_tx_phy = BT_GAP_LE_PHY_2M,
+				.pref_rx_phy = BT_GAP_LE_PHY_2M,
+			};
+			bt_conn_le_phy_update(active_conn, &phy_2m);
+		}
+		if (rssi <= QOS_RSSI_SEVERE_DBM) {
+			qos_poor_score = MIN(QOS_DEGRADE_SCORE_TRIG, qos_poor_score + 3);
+		} else if (rssi <= QOS_RSSI_DEGRADE_DBM) {
+			qos_poor_score = MIN(QOS_DEGRADE_SCORE_TRIG, qos_poor_score + 2);
+		} else if (rssi > QOS_RSSI_DEGRADE_DBM + 2 && qos_poor_score > 0) {
+			qos_poor_score--;
+		}
+
+		if (qos_poor_score >= QOS_DEGRADE_SCORE_TRIG) {
+			qos_degraded = true;
+			qos_pending_llpm_restore = false;
+			qos_poor_score = 0;
+			qos_good_score = 0;
+			k_work_cancel_delayable(&qos_llpm_restore_work);
+			LOG_WRN("[QOS_FALLBACK] Weak RF (RSSI=%d dBm) -> exiting LLPM to 7.5ms (retransmit headroom)",
+				rssi);
+			send_llpm_handshake(false);
+			if (llpm_active) {
+				/* Central-initiated update exits LLPM fast (~20ms) without waiting for GATT RT */
+				struct bt_le_conn_param p75 = BT_LE_CONN_PARAM_INIT(6, 6, 0, 400);
+				int perr = bt_conn_le_param_update(active_conn, &p75);
+				if (!perr) {
+					qos_param_update_inflight = true;
+				} else if (perr != -EALREADY) {
+					LOG_WRN("[QOS_FALLBACK] param update 7.5ms err=%d", perr);
+				}
 			}
-		} else {
-			qos_poor_rssi_streak = 0;
+#if !IS_ENABLED(CONFIG_BT_CTLR_SDC_LLPM)
+			else if (current_phy != BT_GAP_LE_PHY_1M) {
+				k_work_reschedule(&qos_phy_1m_work, K_NO_WAIT);
+			}
+#endif
 		}
 	} else {
+#if !IS_ENABLED(CONFIG_BT_CTLR_SDC_LLPM)
+		if (!llpm_active && current_phy != BT_GAP_LE_PHY_1M) {
+			k_work_reschedule(&qos_phy_1m_work, K_NO_WAIT);
+		}
+#endif
+
 		if (rssi >= QOS_RSSI_RECOVER_DBM) {
-			if (++qos_good_rssi_streak >= QOS_HYSTERESIS_SEC) {
-				qos_degraded = false;
-				qos_good_rssi_streak = 0;
-				qos_poor_rssi_streak = 0;
-				LOG_INF("[QOS_RECOVER] RF strong (RSSI=%d dBm) -> restoring 2M PHY / LLPM",
-					rssi);
+			qos_good_score = MIN(QOS_RECOVER_SCORE_TRIG, qos_good_score + 1);
+		} else if (rssi < QOS_RSSI_RECOVER_DBM - 2 && qos_good_score > 0) {
+			qos_good_score--;
+		}
+
+		if (qos_good_score >= QOS_RECOVER_SCORE_TRIG) {
+			qos_degraded = false;
+			qos_good_score = 0;
+			qos_poor_score = 0;
+			k_work_cancel_delayable(&qos_phy_1m_work);
+			LOG_INF("[QOS_RECOVER] RF strong (RSSI=%d dBm) -> restoring 2M PHY, then LLPM",
+				rssi);
+			qos_pending_llpm_restore = true;
+			if (current_phy != BT_GAP_LE_PHY_2M) {
 				const struct bt_conn_le_phy_param phy_2m = {
 					.options = BT_CONN_LE_PHY_OPT_NONE,
 					.pref_tx_phy = BT_GAP_LE_PHY_2M,
 					.pref_rx_phy = BT_GAP_LE_PHY_2M,
 				};
 				bt_conn_le_phy_update(active_conn, &phy_2m);
-				send_llpm_handshake(true);
+			} else {
+				k_work_reschedule(&qos_llpm_restore_work, K_NO_WAIT);
 			}
-		} else {
-			qos_good_rssi_streak = 0;
 		}
 	}
 }
@@ -1087,7 +1184,7 @@ int main(void)
 	}
 
 	k_sleep(K_MSEC(400));
-	LOG_INF("=== LaLaDock Receiver (Step 1: USB Suspend/Wakeup, NKRO, Auto-CCC, WDT) ===");
+	LOG_INF("=== LaLaDock Receiver (BLE HOGP + SDC LLPM + Dynamic RSSI QoS) ===");
 
 	int err = bt_enable(NULL);
 	if (err) {
@@ -1103,7 +1200,7 @@ int main(void)
 			wdt_feed(wdt, wdt_channel);
 		}
 		qos_monitor_tick();
-		k_sleep(K_SECONDS(1));
+		k_sleep(K_MSEC(QOS_TICK_MS));
 	}
 	return 0;
 }
